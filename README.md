@@ -16,12 +16,20 @@ installation report or a parts sheet on site, with no connection, and the platfo
      installation report, so once it exists on the iPad the button opens that one
      (**Resume installation** while it is a draft).
    Above the list, **Parts used** starts a parts sheet for a trip to one customer's sites (see below).
-4. Press **Finish**. The A4 report appears: **Print / Save as PDF** uses Safari's own print,
-   and **Save data file** shares or downloads the report data file.
-5. Send the data file to the office, import it on the platform, and **Mark as sent**.
+4. Press **Finish**. The A4 report appears. **Share** hands the share sheet the data file
+   and, for a service or installation report, its PDF - files only, since a title beside
+   them comes out on the iPad as an extra .txt file. A parts sheet shares its data file
+   alone: it is internal. **Print / Save as PDF** uses Safari's own print, as a fallback.
+5. Send the files to the office, import them on the platform, and **Mark as sent**.
 
 Everything the app needs is in this folder; it loads nothing from the internet. The
 service worker keeps it working offline once it has been opened once.
+
+`report-pdf.js` draws the PDF with jsPDF (`vendor/`, MIT, 4.2.1 exactly as published - a
+test pins its hash, so never edit it). Its look follows the print sheet, but the two are
+drawn separately: **change the report's look in one, change it in the other.** The PDF
+is made when a finished report opens, because Safari opens the share sheet only straight
+after a tap.
 
 This folder is the source. `css/` and `fonts/` are copied in by the build from
 `src/static/`, and the build stamps the version into `sw.js`. Never edit the copies.

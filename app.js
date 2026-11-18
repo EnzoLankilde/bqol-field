@@ -362,6 +362,9 @@
             kind: kind,
             bq: String(unit.bq),
             label: unit.label || String(unit.bq),
+            // Kept for Reports, in case a later pack no longer holds the unit.
+            customer: asText(unit.customer),
+            site: asText(unit.site),
             status: "draft",
             updated_at: nowIso(),
             values: startingValues(unit, kind, unplanned),
@@ -616,6 +619,10 @@
 
     function afterRender(where) {
         if (where.name === "units") applyUnitFilter();
+        if (where.name === "finished") {
+            const record = currentRecord();
+            if (record && record.report && record.sheet) prepareShare(record);
+        }
         const summary = document.querySelector(".form-error-summary");
         if (summary) summary.scrollIntoView({ block: "start" });
     }
@@ -1160,8 +1167,8 @@
                 <span class="spacer"></span>
                 <button class="btn btn-ghost" type="button" data-action="edit">Edit</button>
                 ${record.status === "sent" ? "" : `<button class="btn btn-secondary" type="button" data-action="mark-sent">Mark as sent</button>`}
-                <button class="btn btn-secondary" type="button" data-action="save-file">Save data file</button>
-                <button class="btn btn-primary" type="button" data-action="print">Print / Save as PDF</button>
+                <button class="btn btn-secondary" type="button" data-action="print">Print / Save as PDF</button>
+                <button class="btn btn-primary" type="button" data-action="share">Share</button>
             </div>
             <div class="field-bar-notes">${banners()}</div>
             ${finishedMarkup(record)}
@@ -1174,6 +1181,8 @@
         return kind === KIND_INSTALLATION ? installationSheetMarkup(record.sheet) : sheetMarkup(record.sheet);
     }
 
+    /* The service and installation sheets are drawn twice: here for the screen
+       and print, and in report-pdf.js for Share. Change one, change the other. */
     function sheetMarkup(sheet) {
         const info = [["Customer", sheet.customer], ["Site", sheet.site], ["Placement", sheet.placement],
             ["BQOL serial", sheet.bq], ["Customer serial", sheet.customer_serial], ["Date", sheet.event_date],
@@ -1291,38 +1300,114 @@
         return `report-${safe(report.bq)}-${safe(report.fields.event_date)}.json`;
     }
 
-    async function saveDataFile() {
+    /* ---------------------------------------------------------------- Share
+       One button: the data file and, for a service or installation, its PDF -
+       the one the customer is sent and the office keeps (`field_import --pdf`).
+       A parts sheet is internal, so it shares its data file alone. Only files
+       go to the share sheet: a title or text beside them comes out on the iPad
+       as an extra .txt file. Safari opens the share sheet only straight after a
+       tap, so the files are made when the finished report opens, not on Share. */
+    const shared = { key: "", files: null, pending: null };
+    let pdfFonts = null;
+
+    function shareKey(record) {
+        return `${record.id}|${record.updated_at}`;
+    }
+
+    function prepareShare(record) {
+        const key = shareKey(record);
+        if (shared.key === key) return shared.pending || Promise.resolve(shared.files);
+        shared.key = key;
+        shared.files = null;
+        shared.pending = shareFiles(record).then((files) => {
+            if (shared.key === key) {
+                shared.files = files;
+                shared.pending = null;
+            }
+            return files;
+        });
+        return shared.pending;
+    }
+
+    async function shareFiles(record) {
+        const name = reportFileName(record.report, record);
+        const json = JSON.stringify(record.report, null, 2);
+        const files = { list: [{ name: name, blob: new Blob([json], { type: "application/json" }) }], pdfFailed: false };
+        if (kindOf(record) === KIND_PARTS) return files;
+        try {
+            const blob = window.BqolReportPdf.make(record.sheet, kindOf(record), await loadPdfFonts());
+            files.list.push({ name: name.replace(/\.json$/, ".pdf"), blob: blob });
+        } catch (error) {
+            files.pdfFailed = true;
+        }
+        return files;
+    }
+
+    /** Barlow from the app's own fonts/ folder - offline, from the cache. None
+        means Helvetica: the PDF is still made. */
+    async function loadPdfFonts() {
+        if (pdfFonts) return pdfFonts;
+        const fonts = {};
+        try {
+            for (const [face, file] of Object.entries(window.BqolReportPdf.FONT_FILES)) {
+                const response = await fetch(`fonts/${file}`);
+                if (!response.ok) return {};
+                fonts[face] = toBase64(await response.arrayBuffer());
+            }
+        } catch (error) {
+            return {};
+        }
+        pdfFonts = fonts;
+        return fonts;
+    }
+
+    function toBase64(buffer) {
+        const bytes = new Uint8Array(buffer);
+        let text = "";
+        for (let start = 0; start < bytes.length; start += 0x8000) {
+            text += String.fromCharCode.apply(null, bytes.subarray(start, start + 0x8000));
+        }
+        return btoa(text);
+    }
+
+    async function shareReport() {
         const record = currentRecord();
         if (!record || !record.report) return;
-        const json = JSON.stringify(record.report, null, 2);
-        const name = reportFileName(record.report, record);
-        const file = makeFile(json, name);
-        if (file && navigator.canShare && navigator.canShare({ files: [file] })) {
+        const ready = shared.key === shareKey(record) && shared.files;
+        const files = ready || await prepareShare(record);
+        const names = files.list.map((entry) => entry.name).join(" and ");
+        const noPdf = files.pdfFailed ? " The PDF could not be made - use Print / Save as PDF for it." : "";
+        const asFiles = toFiles(files.list);
+        if (asFiles && navigator.canShare && navigator.canShare({ files: asFiles })) {
             try {
-                await navigator.share({ files: [file], title: name });
-                showFlash(`Shared ${name}. Mark the report as sent once it has gone.`);
+                await navigator.share({ files: asFiles });
+                showFlash(`Shared ${names}.${noPdf} Mark the report as sent once it has gone.`);
                 return;
             } catch (error) {
                 if (error && error.name === "AbortError") return;
+                if (!ready && error && error.name === "NotAllowedError") {
+                    showFlash("The files are ready now - press Share again.");
+                    return;
+                }
             }
         }
-        downloadText(json, name);
-        showFlash(`Saved ${name}. Send it to the office, then mark the report as sent.`);
+        files.list.forEach(download);
+        showFlash(`Saved ${names}.${noPdf} Send them to the office, then mark the report as sent.`);
     }
 
-    function makeFile(text, name) {
+    function toFiles(list) {
         try {
-            return new File([text], name, { type: "application/json" });
+            return list.map((entry) => new File([entry.blob], entry.name, { type: entry.blob.type }));
         } catch (error) {
             return null;
         }
     }
 
-    function downloadText(text, name) {
-        const url = URL.createObjectURL(new Blob([text], { type: "application/json" }));
+    function download(entry) {
+        const url = URL.createObjectURL(entry.blob);
         const link = document.createElement("a");
         link.href = url;
-        link.download = name;
+        link.download = entry.name;
         document.body.appendChild(link);
         link.click();
         link.remove();
@@ -2408,14 +2493,28 @@
         const actions = state.confirmDelete === record.id ? deleteConfirm(record) : `
             <button class="btn btn-secondary" type="button" data-action="open-report" data-id="${id}">Open</button>
             <button class="btn btn-ghost" type="button" data-action="ask-delete" data-id="${id}">Delete</button>`;
+        const place = unitPlace(record);
         return `<tr>
-            <td data-th="Unit or site"><strong>${esc(record.label)}</strong></td>
+            <td data-th="Unit or site"><strong>${esc(record.label)}</strong>${place ? `<br><span class="muted">${esc(place)}</span>` : ""}</td>
             <td data-th="Report">${esc(KIND_TITLE[kind])}</td>
             <td data-th="Date">${esc(date)}</td>
             <td data-th="Status">${badge(record.status)}</td>
             <td data-th="Last changed">${esc(niceStamp(record.updated_at))}</td>
             <td data-th=""><div class="field-actions">${actions}</div></td>
         </tr>`;
+    }
+
+    /** "Customer · Site" under a unit's report, so a technician who cannot
+        recall the serial knows it by its customer (Enzo, 2026-11-18). Read from
+        the pack, so reports started before this get it too; the record's own
+        copy stands in when the pack no longer holds the unit. A parts sheet has
+        no unit - its label already names the customer. */
+    function unitPlace(record) {
+        if (!record.bq) return "";
+        const unit = findUnit(record.bq);
+        const customer = unit ? asText(unit.customer) : asText(record.customer);
+        const site = unit ? asText(unit.site) : asText(record.site);
+        return [customer, site].filter(Boolean).join(" · ");
     }
 
     function deleteConfirm(record) {
@@ -2450,7 +2549,7 @@
         "cancel-delete": () => { state.confirmDelete = ""; render(); },
         "confirm-delete": (el) => deleteReport(el.getAttribute("data-id")),
         "print": () => window.print(),
-        "save-file": () => { saveDataFile(); },
+        "share": () => { shareReport(); },
         "mark-sent": markSent,
         "edit": editRecord,
         "new-parts": newParts,

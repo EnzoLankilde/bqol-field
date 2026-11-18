@@ -3,11 +3,13 @@
    placeholder, so every new build gets a fresh cache and the old one goes. */
 "use strict";
 
-const CACHE_NAME = "bqol-field-7ce68834a95c";
+const CACHE_NAME = "bqol-field-e677b6b94c86";
 const SHELL = [
     "./",
     "index.html",
     "app.js",
+    "report-pdf.js",
+    "vendor/jspdf.umd.min.js",
     "field.css",
     "manifest.webmanifest",
     "css/styles.css",
