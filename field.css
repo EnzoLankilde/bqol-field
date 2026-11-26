@@ -35,7 +35,9 @@ input[type="file"].input { padding: 10px; }
 .field-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
 .field-actions .error { flex-basis: 100%; text-align: right; }
 .field-danger { background: var(--u-overdue-bg); border-color: var(--u-overdue-bg); }
-.field-units td:last-child, .field-reports td:last-child { text-align: right; }
+.field-units td:last-child, .field-reports td:last-child,
+.field-waiting td:last-child, .field-checklists td:last-child { text-align: right; }
+.field-no-visit { font-size: 14px; }
 
 .field-flash { border: 1px solid var(--color-text); padding: var(--space-3); margin-bottom: var(--space-6); font-size: 14px; }
 .field-banner { font-size: 14px; }
@@ -59,6 +61,8 @@ input[type="file"].input { padding: 10px; }
 .parts-pick-list { max-height: 280px; overflow-y: auto; -webkit-overflow-scrolling: touch; border: 1px solid var(--color-divider); background: var(--color-surface); margin-top: 2px; }
 .parts-pick-option { display: block; width: 100%; text-align: left; padding: 12px var(--space-4); border: 0; border-bottom: 1px solid var(--color-divider); background: transparent; font: inherit; color: inherit; }
 .parts-pick-option.is-chosen { font-weight: 600; }
+.parts-reports .badge { margin-left: 4px; }
+.field-no-report { margin: 0 0 var(--space-2); }
 .parts-sheet .num { text-align: right; white-space: nowrap; }
 .parts-sheet .parts-foot { font-size: 8.5pt; margin-top: 4px; }
 
@@ -71,6 +75,9 @@ input[type="file"].input { padding: 10px; }
 .field-finished { background: var(--color-surface); min-height: 100vh; padding: 0 16px; }
 .field-finished .report-bar { flex-wrap: wrap; padding: 16px 0; }
 .field-bar-notes { max-width: 210mm; margin: 0 auto; }
+/* Which checklist a service report is on - or that it needs one before it may leave. */
+.field-gate { font-size: 14px; border-left: 4px solid var(--u-plan-line); padding: var(--space-2) var(--space-3); margin: 0 0 var(--space-4); }
+.field-gate.is-blocked { border-left-color: var(--u-warning-line); background: var(--u-warning-bg); color: var(--u-warning-fg); }
 .field-finished .report-sheet { width: auto; max-width: 210mm; }
 .report-sheet.field-sheet { page: field-sheet; }
 
@@ -80,7 +87,8 @@ input[type="file"].input { padding: 10px; }
     .field-finished .report-info div:nth-child(3n) { border-right: 1px solid #e1e3ea; }
     .field-actions { justify-content: flex-start; }
     .field-actions .error { text-align: left; }
-    .field-units td:last-child, .field-reports td:last-child { text-align: left; }
+    .field-units td:last-child, .field-reports td:last-child,
+    .field-waiting td:last-child, .field-checklists td:last-child { text-align: left; }
 }
 
 @page field-sheet { size: A4; margin: 12mm; }
@@ -89,4 +97,6 @@ input[type="file"].input { padding: 10px; }
     .nav, .report-bar, .field-bar-notes, .shell { display: none !important; }
     body, .field-finished { background: #fff; padding: 0; min-height: 0; }
     .field-finished .report-sheet { width: auto; max-width: none; margin: 0; padding: 0; box-shadow: none; min-height: 0; }
+    /* Safari's own Print, from its share menu, is no way round the checklist. */
+    .field-finished.is-blocked .report-sheet { display: none !important; }
 }

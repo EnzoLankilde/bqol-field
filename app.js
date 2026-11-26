@@ -8,6 +8,8 @@
 (function () {
     const PACK_KEY = "bqolField.pack";
     const REPORTS_KEY = "bqolField.reports";
+    // Set the first time an app with the checklist rule opens on this iPad.
+    const RULE_KEY = "bqolField.checklistRule";
     const PACK_FORMAT = "bqol-field-pack";
     const REPORT_FORMAT = "bqol-field-report";
     const FORMAT_VERSION = 1;
@@ -17,7 +19,9 @@
     const KIND_SERVICE = "service";
     const KIND_INSTALLATION = "installation";
     const KIND_PARTS = "parts";
-    const KIND_TITLE = { service: "Service report", installation: "Installation report", parts: "Parts used" };
+    const KIND_TITLE = { service: "Service report", installation: "Installation report", parts: "Checklist" };
+    // The key a checklist's "reports covered" message is kept under; not a pack field.
+    const REPORTS_ERROR = "report_ids";
     const ACTIVITY_SECTION = "activity";
     const DASH = "—";
     const BASE_KEYS = ["event_id", "event_date", "event_type", "cycle_visit",
@@ -116,15 +120,30 @@
             record.kind = kindOf(record);
             if (record.kind === KIND_PARTS) normaliseParts(record.parts);
         });
+        exemptSentReports();
     }
 
     /** A parts draft saved before a sheet could cover several sites held one
-        `site_id`; it becomes a list of one. */
+        `site_id`; it becomes a list of one. One saved before checklists named
+        their service reports covers none. */
     function normaliseParts(parts) {
         if (!isRecord(parts)) return;
         if (!Array.isArray(parts.site_ids)) parts.site_ids = parts.site_id ? [String(parts.site_id)] : [];
         delete parts.site_id;
         if (parts.customer_key === undefined) parts.customer_key = "";
+        if (!Array.isArray(parts.report_ids)) parts.report_ids = [];
+    }
+
+    /** The first time this app opens on an iPad, every service report already
+        marked as sent has left it, so it never needs a checklist. Done once:
+        a report sent later is sent under the rule. */
+    function exemptSentReports() {
+        if (readStore(RULE_KEY)) return;
+        state.reports.forEach((record) => {
+            if (record.kind === KIND_SERVICE && record.status === "sent") record.sent_before_checklists = true;
+        });
+        writeStore(RULE_KEY, nowIso());
+        saveReports();
     }
 
     function isRecord(record) {
@@ -329,16 +348,6 @@
         return values;
     }
 
-    /** An unplanned visit is a service report outside the cycle: no visit to
-        close, no task list, and the technician names the work himself. */
-    function unplannedValues(unit) {
-        const values = prefillValues(unit);
-        values.event_id = UNPLANNED;
-        values.cycle_visit = "";
-        values.event_type = "";
-        return values;
-    }
-
     /** Every header and checklist field present, with what the platform knows
         filled in. With no install date on record, today - it is being
         installed now. */
@@ -351,12 +360,11 @@
         return values;
     }
 
-    function startingValues(unit, kind, unplanned) {
-        if (kind === KIND_INSTALLATION) return installationValues(unit);
-        return unplanned ? unplannedValues(unit) : prefillValues(unit);
+    function startingValues(unit, kind) {
+        return kind === KIND_INSTALLATION ? installationValues(unit) : prefillValues(unit);
     }
 
-    function newRecord(unit, kind, unplanned) {
+    function newRecord(unit, kind) {
         const record = {
             id: newId(),
             kind: kind,
@@ -367,7 +375,7 @@
             site: asText(unit.site),
             status: "draft",
             updated_at: nowIso(),
-            values: startingValues(unit, kind, unplanned),
+            values: startingValues(unit, kind),
             deviation_found: false,
             sheet: null,
             report: null,
@@ -595,8 +603,15 @@
         else window.location.hash = hash;
     }
 
-    function setNav(name) {
-        const current = { report: "units", finished: "reports" }[name] || name;
+    /** A checklist's form and sheet sit under Checklists; every other report
+        under Units while it is a draft, and Reports once finished. */
+    function navFor(where) {
+        const record = where.id ? findRecord(where.id) : null;
+        if (record && kindOf(record) === KIND_PARTS) return "checklists";
+        return { report: "units", finished: "reports" }[where.name] || where.name;
+    }
+
+    function setNav(current) {
         document.querySelectorAll("[data-nav]").forEach((link) => {
             if (link.getAttribute("data-nav") === current) link.setAttribute("aria-current", "page");
             else link.removeAttribute("aria-current");
@@ -605,10 +620,10 @@
 
     function render() {
         const where = route();
-        setNav(where.name);
+        setNav(navFor(where));
         const app = document.getElementById("app");
         const screens = {
-            pack: renderPack, reports: renderReports, units: renderUnits,
+            pack: renderPack, reports: renderReports, units: renderUnits, checklists: renderChecklists,
             report: () => renderForm(where.id), finished: () => renderFinished(where.id),
         };
         const screen = screens[where.name] || renderUnits;
@@ -621,7 +636,7 @@
         if (where.name === "units") applyUnitFilter();
         if (where.name === "finished") {
             const record = currentRecord();
-            if (record && record.report && record.sheet) prepareShare(record);
+            if (record && record.report && record.sheet && shareGate(record).ready) prepareShare(record);
         }
         const summary = document.querySelector(".form-error-summary");
         if (summary) summary.scrollIntoView({ block: "start" });
@@ -727,7 +742,6 @@
         return `<main class="shell">
             ${banners()}
             ${pageHead(`Field pack of ${niceDate(asText(state.pack.made_on))}`, "Units", `${state.pack.units.length} units`)}
-            ${partsEntry()}
             <div class="field field-search">
                 <label for="unit-search">Search</label>
                 <input class="input" type="search" id="unit-search" value="${esc(state.unitQuery)}"
@@ -758,17 +772,19 @@
         </tr>`;
     }
 
-    /** A draft resumes as the kind it is. An unplanned visit is a service
-        report, so it is offered only while no service draft is waiting. */
+    /** A draft resumes as the kind it is. A service report is for a planned
+        visit only: a callout is recorded on a checklist alone (Enzo,
+        2026-11-26), so a unit with no planned visit offers no new report. */
     function unitButtons(unit) {
         const bq = String(unit.bq);
         const serviceDraft = draftFor(bq, KIND_SERVICE);
+        const planned = Array.isArray(unit.open_visits) && unit.open_visits.length > 0;
         const button = (style, action, text) => `<button class="btn ${style}" type="button"
                 data-action="${action}" data-bq="${esc(bq)}">${esc(text)}</button>`;
-        let html = serviceDraft
-            ? button("btn-secondary", "open-unit", "Resume service draft")
-            : button("btn-primary", "open-unit", "New report")
-              + button("btn-secondary", "open-unplanned", "Unplanned visit");
+        let html = "";
+        if (serviceDraft) html = button("btn-secondary", "open-unit", "Resume service draft");
+        else if (planned) html = button("btn-primary", "open-unit", "New report");
+        else html = `<span class="hint field-no-visit">No planned visit - a callout goes on a checklist</span>`;
         const installed = installationRecordFor(bq);
         if (installed && installed.status === "draft") {
             html += button("btn-secondary", "open-installation", "Resume installation");
@@ -791,11 +807,12 @@
         if (count) count.textContent = query ? `Showing ${shown} of ${rows.length}.` : "";
     }
 
-    function openUnit(bq, unplanned) {
+    function openUnit(bq) {
         const draft = draftFor(bq, KIND_SERVICE);
         const unit = findUnit(bq);
-        if (!draft && !unit) return;
-        const record = draft || newRecord(unit, KIND_SERVICE, unplanned);
+        const planned = unit && Array.isArray(unit.open_visits) && unit.open_visits.length > 0;
+        if (!draft && !planned) return;
+        const record = draft || newRecord(unit, KIND_SERVICE);
         state.errors = {};
         go(`#report/${encodeURIComponent(record.id)}`);
     }
@@ -810,7 +827,7 @@
             return;
         }
         if (!unit || !installationOffered(unit)) return;
-        const record = newRecord(unit, KIND_INSTALLATION, false);
+        const record = newRecord(unit, KIND_INSTALLATION);
         state.errors = {};
         go(`#report/${encodeURIComponent(record.id)}`);
     }
@@ -878,16 +895,17 @@
             const value = String(visit.id);
             return `<option value="${esc(value)}"${values.event_id === value ? " selected" : ""}>${esc(visit.label)}</option>`;
         }).join("");
-        const unplannedSelected = values.event_id === UNPLANNED || !visits.length;
+        // Only a report started before callouts moved to checklists is unplanned.
+        const unplanned = values.event_id === UNPLANNED
+            ? `<option value="${UNPLANNED}" selected>An unplanned visit — callout, exchange</option>` : "";
         return `<div class="form-section">
             <h3>Which visit</h3>
             <div class="field">
                 <label for="event_id">Planned visit</label>
                 <select class="${inputClass("event_id")}" id="event_id" name="event_id">
-                    ${options}
-                    <option value="${UNPLANNED}"${unplannedSelected ? " selected" : ""}>An unplanned visit — callout, exchange</option>
+                    ${options}${unplanned}
                 </select>
-                ${note("event_id", "Closing a planned visit keeps the schedule honest. Choose unplanned for work nobody booked.")}
+                ${note("event_id", "Closing a planned visit keeps the schedule honest. A callout goes on a checklist, not a service report.")}
             </div>
         </div>`;
     }
@@ -1160,17 +1178,20 @@
             return `<main class="shell">${pageHead("", "No finished report")}<p>This report is not finished. <a href="#reports">Back to reports</a></p></main>`;
         }
         state.currentId = record.id;
-        return `<div class="field-finished">
+        const gate = shareGate(record);
+        const off = gate.ready ? "" : " disabled";
+        const back = kindOf(record) === KIND_PARTS ? `<a href="#checklists">← Checklists</a>` : `<a href="#reports">← Reports</a>`;
+        return `<div class="field-finished${gate.ready ? "" : " is-blocked"}">
             <div class="report-bar">
-                <a href="#reports">← Reports</a>
+                ${back}
                 ${badge(record.status)}
                 <span class="spacer"></span>
                 <button class="btn btn-ghost" type="button" data-action="edit">Edit</button>
-                ${record.status === "sent" ? "" : `<button class="btn btn-secondary" type="button" data-action="mark-sent">Mark as sent</button>`}
-                <button class="btn btn-secondary" type="button" data-action="print">Print / Save as PDF</button>
-                <button class="btn btn-primary" type="button" data-action="share">Share</button>
+                ${record.status === "sent" ? "" : `<button class="btn btn-secondary" type="button" data-action="mark-sent"${off}>Mark as sent</button>`}
+                <button class="btn btn-secondary" type="button" data-action="print"${off}>Print / Save as PDF</button>
+                <button class="btn btn-primary" type="button" data-action="share"${off}>Share</button>
             </div>
-            <div class="field-bar-notes">${banners()}</div>
+            <div class="field-bar-notes">${banners()}${gate.line ? `<p class="field-gate${gate.ready ? "" : " is-blocked"}">${gate.line}</p>` : ""}</div>
             ${finishedMarkup(record)}
         </div>`;
     }
@@ -1372,7 +1393,7 @@
 
     async function shareReport() {
         const record = currentRecord();
-        if (!record || !record.report) return;
+        if (!record || !record.report || !shareGate(record).ready) return;
         const ready = shared.key === shareKey(record) && shared.files;
         const files = ready || await prepareShare(record);
         const names = files.list.map((entry) => entry.name).join(" and ");
@@ -1419,9 +1440,15 @@
         render();
     }
 
+    /** Print is a way out of the iPad too, so it waits for a checklist as Share does. */
+    function printReport() {
+        const record = currentRecord();
+        if (record && shareGate(record).ready) window.print();
+    }
+
     function markSent() {
         const record = currentRecord();
-        if (!record) return;
+        if (!record || !shareGate(record).ready) return;
         record.status = "sent";
         touch(record);
         showFlash("Marked as sent.");
@@ -1447,7 +1474,7 @@
        table - the rule itself is never run here. */
 
     /** The pack's parts sheet, or null. An older pack has none, and then no
-        "Parts used" is offered - never an error. */
+        checklist is offered - never an error. */
     function partsPack() {
         const pack = state.pack;
         if (!pack || !pack.parts || !pack.billing || !pack.parts_sheet) return null;
@@ -1545,6 +1572,84 @@
     function partsCovered(record) {
         if (!partsPack() || !record.parts) return false;
         return record.parts.site_ids.every((id) => Boolean(findSite(id)));
+    }
+
+    /* -------- the service reports a checklist covers
+       Every service report needs a checklist before it leaves the iPad (Enzo,
+       2026-11-26). One checklist covers many reports; a report is on one
+       checklist only. The checklist keeps the list and a report keeps
+       nothing, so the two can never disagree. A link holds only while the
+       report still fits: its unit ticked, its date the trip date, and the
+       visit type a cycle visit - a callout's checklist names units only. */
+
+    function checklists() {
+        return state.reports.filter((record) => kindOf(record) === KIND_PARTS && isRecord(record.parts));
+    }
+
+    /** Whether the visit type is a cycle visit, which is what a service report
+        is for. With no parts list in the pack it cannot be told, and the
+        checklist's own list stands. */
+    function coversReports(parts) {
+        return !partsPack() || isCycleVisitType(parts.visit_type);
+    }
+
+    function fitsChecklist(parts, report) {
+        if (!report || kindOf(report) !== KIND_SERVICE || report.sent_before_checklists) return false;
+        const day = asText((report.values || {}).event_date).trim();
+        return coversReports(parts) && parts.units.indexOf(String(report.bq)) !== -1
+            && day !== "" && day === asText(parts.trip_date).trim();
+    }
+
+    /** The checklist covering a report, or null. Should two ever name the
+        same report, the first one made holds it. */
+    function checklistOf(report) {
+        return checklists().find((record) => record.parts.report_ids.indexOf(report.id) !== -1
+            && fitsChecklist(record.parts, report)) || null;
+    }
+
+    function coveredElsewhere(report, record) {
+        const owner = checklistOf(report);
+        return Boolean(owner) && owner.id !== record.id;
+    }
+
+    /** The reports this checklist covers, in the order they were ticked. */
+    function coveredReports(record) {
+        return record.parts.report_ids.map(findRecord)
+            .filter((report) => report && fitsChecklist(record.parts, report) && !coveredElsewhere(report, record));
+    }
+
+    /** What the block offers: every service report for a ticked unit, dated
+        the trip date and on no other checklist - unit by unit, drafts too. */
+    function offeredReports(record) {
+        const parts = record.parts;
+        return parts.units.reduce((all, bq) => all.concat(state.reports.filter((report) => String(report.bq) === bq
+            && fitsChecklist(parts, report) && !coveredElsewhere(report, record))), []);
+    }
+
+    /** Drop every report that no longer fits - a unit unticked, the date or
+        the visit type changed, or the report deleted. */
+    function pruneReports(record) {
+        record.parts.report_ids = coveredReports(record).map((report) => report.id);
+    }
+
+    /** May this report be shared, printed and marked as sent - and the line
+        under the bar that says why. A report sent before the rule came to
+        this iPad has already gone. */
+    function shareGate(record) {
+        if (kindOf(record) !== KIND_SERVICE || record.sent_before_checklists) return { ready: true, line: "" };
+        const checklist = checklistOf(record);
+        if (!checklist) {
+            return { ready: false, line: `Share opens once this report is on a finished checklist. <a href="#checklists">Go to Checklists</a>` };
+        }
+        const name = esc(`${checklist.label}, ${niceDate(asText(checklist.parts.trip_date))}`);
+        if (checklist.status === "draft") {
+            return { ready: false, line: `On the checklist ${name} - finish it to share this report. <a href="#report/${encodeURIComponent(checklist.id)}">Open the checklist</a>` };
+        }
+        return { ready: true, line: `On the checklist ${name}.` };
+    }
+
+    function reportName(report) {
+        return `${report.label} · ${niceDate(asText((report.values || {}).event_date))}`;
     }
 
     /** The customer's agreement on the trip day, as a site carries it. The one piece of date logic
@@ -1653,6 +1758,7 @@
             visit_type: "",
             technician_id: techs.length === 1 ? String(techs[0].id) : "",
             units: [],
+            report_ids: [],
             notes: "",
             lines: [],
             prefilled: false,
@@ -1715,18 +1821,8 @@
     }
 
     /* -------- the screens */
-    function partsEntry() {
-        if (!partsPack()) return "";
-        const drafts = state.reports.filter((record) => kindOf(record) === KIND_PARTS && record.status === "draft").length;
-        const waiting = drafts ? `<span class="hint">${esc(drafts)} parts sheet${drafts === 1 ? "" : "s"} in progress - open ${drafts === 1 ? "it" : "them"} from <a href="#reports">Reports</a>.</span>` : "";
-        return `<div class="field-actions parts-entry">
-            ${waiting}
-            <button class="btn btn-primary" type="button" data-action="new-parts">Parts used</button>
-        </div>`;
-    }
-
     function partsSummary() {
-        if (!partsPack()) return "Not in this pack - no parts sheet";
+        if (!partsPack()) return "Not in this pack - no checklists";
         const pack = state.pack;
         const provisional = pack.billing.confirmed ? "" : " (provisional)";
         return `<span class="mono">${esc(orDash(asText(pack.parts.version)))}</span> · ${esc(pack.parts.items.length)} items · billing rules <span class="mono">${esc(orDash(asText(pack.billing.version)))}</span>${esc(provisional)}`;
@@ -1734,19 +1830,19 @@
 
     function renderPartsForm(record) {
         if (!partsPack()) {
-            return `<main class="shell shell-form">${pageHead(record.label, "Parts used")}<p>The loaded field pack has no parts list, so this sheet cannot be shown. Load a newer pack on the <a href="#pack">Pack</a> screen.</p></main>`;
+            return `<main class="shell shell-form">${pageHead(record.label, "Checklist")}<p>The loaded field pack has no parts list, so this checklist cannot be shown. Load a newer pack on the <a href="#pack">Pack</a> screen.</p></main>`;
         }
         if (!partsCovered(record)) {
-            return `<main class="shell shell-form">${pageHead(record.label, "Parts used")}<p>A site on this sheet is not in the loaded field pack. Load the pack it came from on the <a href="#pack">Pack</a> screen.</p></main>`;
+            return `<main class="shell shell-form">${pageHead(record.label, "Checklist")}<p>A site on this checklist is not in the loaded field pack. Load the pack it came from on the <a href="#pack">Pack</a> screen.</p></main>`;
         }
         state.currentId = record.id;
         const parts = record.parts;
         const count = Object.keys(state.errors).length;
-        const body = parts.step === "lines" ? partsLinesStep(parts) : partsStartStep(parts);
+        const body = parts.step === "lines" ? partsLinesStep(record) : partsStartStep(record);
         return `<main class="shell shell-form">
-            <div class="crumb"><a href="#units">Units</a><span>${esc(record.label)} · Parts used</span></div>
+            <div class="crumb"><a href="#checklists">Checklists</a><span>${esc(record.label)}</span></div>
             ${banners()}
-            ${pageHead(parts.step === "lines" ? recordLabel(parts) : "One sheet per trip to one customer", "Parts used", parts.step === "lines" ? "Step 2 of 2 · Lines" : "Step 1 of 2 · The trip")}
+            ${pageHead(parts.step === "lines" ? recordLabel(parts) : "One checklist per trip to one customer", "Checklist", parts.step === "lines" ? "Step 2 of 2 · Lines" : "Step 1 of 2 · The trip")}
             ${partsNotices(parts)}
             ${count ? `<div class="form-error-summary">Nothing was saved. Check the ${count} field${count === 1 ? "" : "s"} marked below.</div>` : ""}
             <form id="parts-form" novalidate autocomplete="off">${body}</form>
@@ -1765,7 +1861,8 @@
         return html;
     }
 
-    function partsStartStep(parts) {
+    function partsStartStep(record) {
+        const parts = record.parts;
         const types = state.pack.billing.visit_types || {};
         const typeOptions = Object.keys(types).map((key) => `<option value="${esc(key)}"${parts.visit_type === key ? " selected" : ""}>${esc(types[key])}</option>`).join("");
         const techOptions = state.pack.technicians.map((tech) => `<option value="${esc(tech.id)}"${String(parts.technician_id) === String(tech.id) ? " selected" : ""}>${esc(tech.name)}${tech.initials ? ` (${esc(tech.initials)})` : ""}</option>`).join("");
@@ -1800,9 +1897,10 @@
                 <h3>Units serviced</h3>
                 ${tripUnitBoxes(parts)}
             </div>
+            <div id="trip-reports">${tripReportBlock(record)}</div>
             <div class="form-actions">
                 <button class="btn btn-primary" type="submit">Next: lines</button>
-                <a class="btn btn-ghost" href="#units">Back to units</a>
+                <a class="btn btn-ghost" href="#checklists">Back to checklists</a>
                 <span class="spacer label">Saved on this iPad as you type.</span>
             </div>`;
     }
@@ -1852,7 +1950,42 @@
         return `${groups}${note(key, "Tick every unit serviced on this trip. Lines can only go into these.")}`;
     }
 
-    function partsLinesStep(parts) {
+    /** The service reports this checklist covers - for a cycle visit only; a
+        callout's checklist names its units and nothing more. */
+    function tripReportBlock(record) {
+        const parts = record.parts;
+        if (!isCycleVisitType(parts.visit_type)) return "";
+        let body;
+        if (!parts.units.length) {
+            body = `<p class="hint">Tick the units serviced first.</p>`;
+        } else {
+            const offered = offeredReports(record);
+            const boxes = offered.map((report) => `<label class="field-check"><input type="checkbox" data-trip-report="${esc(report.id)}"${parts.report_ids.indexOf(report.id) !== -1 ? " checked" : ""}> ${esc(reportName(report))} ${badge(report.status)}</label>`).join("");
+            body = boxes
+                ? `<div class="parts-units parts-reports">${boxes}</div>`
+                : `<p class="hint">No service report on this iPad for these units on ${esc(niceDate(parts.trip_date))}. Start each unit's report from Units.</p>`;
+            body += unitsWithoutReport(record).map((bq) => `<p class="hint field-no-report">Unit ${esc(unitLabel(bq))} has no service report ticked.</p>`).join("");
+        }
+        return `<div class="form-section">
+                <h3>Service reports on this checklist ∗</h3>
+                ${body}
+                ${note(REPORTS_ERROR, "Only reports for the ticked units, dated the trip date, are listed. A report can be on one checklist only.")}
+            </div>`;
+    }
+
+    function unitsWithoutReport(record) {
+        const covered = coveredReports(record).map((report) => String(report.bq));
+        return record.parts.units.filter((bq) => covered.indexOf(bq) === -1);
+    }
+
+    /** Redrawn on its own, so ticking a box never moves the page. */
+    function refreshReportBlock(record) {
+        const block = document.getElementById("trip-reports");
+        if (block) block.innerHTML = tripReportBlock(record);
+    }
+
+    function partsLinesStep(record) {
+        const parts = record.parts;
         const tech = findTechnician(parts.technician_id);
         const full = parts.lines.length >= state.pack.parts_sheet.lines.length;
         const adds = ADD_BUTTONS.map(([kind, text]) => `<button class="btn btn-secondary" type="button" data-action="add-row" data-kind="${esc(kind)}"${full ? " disabled" : ""}>${esc(text)}</button>`).join("");
@@ -1865,6 +1998,7 @@
                     <dt>Visit type</dt><dd>${esc(visitTypeLabel(parts.visit_type))}</dd>
                     <dt>Technician</dt><dd>${esc(tech ? tech.name : DASH)}</dd>
                     <dt>Units</dt><dd>${esc(parts.units.map(unitLabel).join(", "))}</dd>
+                    ${isCycleVisitType(parts.visit_type) ? `<dt>Service reports</dt><dd>${esc(orDash(coveredReports(record).map(reportName).join(", ")))}</dd>` : ""}
                 </dl>
                 <p><button class="btn btn-ghost" type="button" data-action="parts-start">Change the trip</button></p>
             </div>
@@ -1884,7 +2018,7 @@
             </div>
             <div class="form-actions">
                 <button class="btn btn-primary" type="submit">Finish</button>
-                <a class="btn btn-ghost" href="#units">Back to units</a>
+                <a class="btn btn-ghost" href="#checklists">Back to checklists</a>
                 <span class="spacer label">Saved on this iPad as you type.</span>
             </div>`;
     }
@@ -2095,6 +2229,7 @@
             // first and the screen is redrawn on the second.
             const key = target.getAttribute("data-head");
             editHead(record, key, target.value);
+            pruneReports(record);
             redraw = isChange && ["trip_date", "visit_type"].indexOf(key) !== -1;
         } else if (target.hasAttribute("data-trip-site")) {
             toggleSite(record, target.getAttribute("data-trip-site"), target.checked);
@@ -2102,6 +2237,13 @@
         } else if (target.hasAttribute("data-trip-unit")) {
             setMember(parts.units, target.getAttribute("data-trip-unit"), target.checked);
             parts.units = tripUnits(parts).map((unit) => String(unit.bq)).filter((bq) => parts.units.indexOf(bq) !== -1);
+            pruneReports(record);
+            if (isChange) refreshReportBlock(record);
+        } else if (target.hasAttribute("data-trip-report")) {
+            setMember(parts.report_ids, target.getAttribute("data-trip-report"), target.checked);
+            pruneReports(record);
+            delete state.errors[REPORTS_ERROR];
+            if (isChange) refreshReportBlock(record);
         } else if (target.hasAttribute("data-unit")) {
             const line = parts.lines[Number(target.getAttribute("data-row"))];
             if (line) setMember(line.units, target.getAttribute("data-unit"), target.checked);
@@ -2146,9 +2288,13 @@
         }
         setMember(parts.site_ids, String(site.id), ticked);
         parts.site_ids = tickedSites(parts).map((each) => String(each.id));
+        const only = siteUnits(site.id);
+        // A site with one unit: ticking the site means that unit was serviced.
+        if (ticked && only.length === 1) setMember(parts.units, String(only[0].bq), true);
         const here = tripUnits(parts).map((unit) => String(unit.bq));
         parts.units = parts.units.filter((bq) => here.indexOf(bq) !== -1);
         pruneToUnits(parts);
+        pruneReports(record);
         if (newCustomer) {
             parts.visit_type = startingVisitType(parts);
             applyRules(parts);
@@ -2159,6 +2305,7 @@
     function startAgain(parts) {
         parts.site_ids = [];
         parts.units = [];
+        parts.report_ids = [];
         parts.lines = [];
         parts.kitted = [];
         parts.prefilled = false;
@@ -2254,6 +2401,7 @@
     function toLines() {
         const record = currentParts();
         if (!record) return;
+        pruneReports(record);
         state.errors = tripErrors(record.parts);
         if (!Object.keys(state.errors).length) {
             fitLinesToUnits(record.parts);
@@ -2281,6 +2429,9 @@
         if (!parts.technician_id) errors[headerName("technician_id")] = "Technician is required.";
         else if (!findTechnician(parts.technician_id)) errors[headerName("technician_id")] = "That technician is not in the platform. Choose one from the list.";
         if (!parts.units.length) errors[headerName("units")] = "Tick the units serviced on this trip.";
+        else if (isCycleVisitType(parts.visit_type) && !parts.report_ids.length) {
+            errors[REPORTS_ERROR] = "Tick the service reports this checklist covers - at least one.";
+        }
         checkLength(headerName("notes"), asText(parts.notes).trim(), PARTS_NOTES_MAX, errors);
         return errors;
     }
@@ -2330,6 +2481,7 @@
         const record = currentParts();
         if (!record || !packCovers(record)) return;
         const parts = record.parts;
+        pruneReports(record);
         state.errors = validateParts(parts);
         if (Object.keys(state.errors).length) {
             if (Object.keys(tripErrors(parts)).length) parts.step = "start";
@@ -2365,6 +2517,13 @@
             version: FORMAT_VERSION,
             kind: KIND_PARTS,
             customer_id: asText((customerSite(parts) || {}).customer_id),
+            // The service reports this checklist covers. The platform matches
+            // parts to the unit's visit on the trip date and reads this not yet.
+            service_reports: coveredReports(record).map((report) => ({
+                bq: asText(report.bq),
+                event_date: asText(report.values.event_date).trim(),
+                event_id: asText(report.values.event_id).trim(),
+            })),
             made_at: nowIso(),
             parts_version: asText(state.pack.parts.version),
             billing_version: asText(state.pack.billing.version),
@@ -2468,6 +2627,72 @@
         </article>`;
     }
 
+    /* ---------------------------------------------------------------- Checklists screen
+       The service reports still waiting for a checklist, then every checklist
+       on this iPad, and the one button that starts a new checklist. */
+    function renderChecklists() {
+        const head = pageHead("On this iPad", "Checklists");
+        if (!state.pack) return `<main class="shell">${banners()}${head}${noPack()}</main>`;
+        if (!partsPack()) {
+            return `<main class="shell">${banners()}${head}<p>The loaded field pack has no parts list, so no checklist can be made. Load a newer pack on the <a href="#pack">Pack</a> screen.</p></main>`;
+        }
+        const newest = (a, b) => String(b.updated_at).localeCompare(String(a.updated_at));
+        const waiting = state.reports.filter((record) => kindOf(record) === KIND_SERVICE
+            && !record.sent_before_checklists && !checklistOf(record)).sort(newest);
+        const made = checklists().sort(newest);
+        return `<main class="shell">
+            ${banners()}
+            ${head}
+            <div class="field-actions parts-entry">
+                <button class="btn btn-primary" type="button" data-action="new-parts">Generate checklist</button>
+            </div>
+            <h2 class="field-subhead">Service reports without a checklist (${esc(waiting.length)})</h2>
+            ${waiting.length ? waitingTable(waiting) : `<p class="hint">Every service report on this iPad is on a checklist.</p>`}
+            <h2 class="field-subhead">Checklists on this iPad (${esc(made.length)})</h2>
+            ${made.length ? checklistTable(made) : `<p class="hint">No checklists on this iPad yet.</p>`}
+        </main>`;
+    }
+
+    function openButton(record) {
+        return `<button class="btn btn-secondary" type="button" data-action="open-report" data-id="${esc(record.id)}">Open</button>`;
+    }
+
+    function waitingTable(records) {
+        const rows = records.map((record) => {
+            const place = unitPlace(record);
+            return `<tr>
+                <td data-th="Unit"><strong>${esc(record.label)}</strong>${place ? `<br><span class="muted">${esc(place)}</span>` : ""}</td>
+                <td data-th="Date">${esc(niceDate(asText((record.values || {}).event_date)))}</td>
+                <td data-th="Status">${badge(record.status)}</td>
+                <td data-th=""><div class="field-actions">${openButton(record)}</div></td>
+            </tr>`;
+        }).join("");
+        return `<div class="table-wrap"><table class="table responsive field-waiting">
+            <thead><tr><th>Unit</th><th>Date</th><th>Status</th><th></th></tr></thead>
+            <tbody>${rows}</tbody>
+        </table></div>`;
+    }
+
+    function checklistTable(records) {
+        const rows = records.map((record) => {
+            const parts = record.parts;
+            const reports = coveredReports(record).map((report) => report.label).join(", ");
+            return `<tr data-checklist="${esc(record.id)}">
+                <td data-th="Customer and sites"><strong>${esc(record.label)}</strong></td>
+                <td data-th="Date">${esc(niceDate(asText(parts.trip_date)))}</td>
+                <td data-th="Visit type">${esc(orDash(visitTypeLabel(parts.visit_type)))}</td>
+                <td data-th="Units">${esc(orDash(parts.units.map(unitLabel).join(", ")))}</td>
+                <td data-th="Service reports">${esc(orDash(reports))}</td>
+                <td data-th="Status">${badge(record.status)}</td>
+                <td data-th=""><div class="field-actions">${openButton(record)}</div></td>
+            </tr>`;
+        }).join("");
+        return `<div class="table-wrap"><table class="table responsive field-checklists">
+            <thead><tr><th>Customer and sites</th><th>Date</th><th>Visit type</th><th>Units</th><th>Service reports</th><th>Status</th><th></th></tr></thead>
+            <tbody>${rows}</tbody>
+        </table></div>`;
+    }
+
     /* ---------------------------------------------------------------- Reports screen */
     function renderReports() {
         const records = state.reports.slice().sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)));
@@ -2518,7 +2743,9 @@
     }
 
     function deleteConfirm(record) {
-        const warning = record.status === "finished" ? " It has not been marked as sent." : "";
+        let warning = record.status === "finished" ? " It has not been marked as sent." : "";
+        const losing = kindOf(record) === KIND_PARTS ? coveredReports(record).length : 0;
+        if (losing) warning += ` ${losing} service report${losing === 1 ? "" : "s"} will lose ${losing === 1 ? "its" : "their"} checklist and cannot be shared until on another.`;
         const id = esc(record.id);
         return `<span class="error">Delete this report? This cannot be undone.${esc(warning)}</span>
             <button class="btn btn-primary field-danger" type="button" data-action="confirm-delete" data-id="${id}">Delete</button>
@@ -2541,14 +2768,13 @@
 
     /* ---------------------------------------------------------------- events */
     const ACTIONS = {
-        "open-unit": (el) => openUnit(el.getAttribute("data-bq"), false),
-        "open-unplanned": (el) => openUnit(el.getAttribute("data-bq"), true),
+        "open-unit": (el) => openUnit(el.getAttribute("data-bq")),
         "open-installation": (el) => openInstallation(el.getAttribute("data-bq")),
         "open-report": (el) => openReport(el.getAttribute("data-id")),
         "ask-delete": (el) => { state.confirmDelete = el.getAttribute("data-id"); render(); },
         "cancel-delete": () => { state.confirmDelete = ""; render(); },
         "confirm-delete": (el) => deleteReport(el.getAttribute("data-id")),
-        "print": () => window.print(),
+        "print": printReport,
         "share": () => { shareReport(); },
         "mark-sent": markSent,
         "edit": editRecord,

@@ -3,7 +3,7 @@
    placeholder, so every new build gets a fresh cache and the old one goes. */
 "use strict";
 
-const CACHE_NAME = "bqol-field-e677b6b94c86";
+const CACHE_NAME = "bqol-field-93a529d1ac2b";
 const SHELL = [
     "./",
     "index.html",
