@@ -356,6 +356,39 @@ tr.trip-member td[data-th="Customer"], tr.trip-member td[data-th="Site"] { color
 .report-sign { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; margin-top: 22mm; break-inside: avoid; }
 .report-sign div { border-top: 1px solid #1b1d24; padding-top: 4px; font-size: 9pt; color: #555a66; }
 .report-foot { margin-top: 16px; padding-top: 6px; border-top: 1px solid #c9ccd6; font-size: 8pt; color: #6b6f7a; display: flex; justify-content: space-between; gap: 12px; }
+/* The Validation of Normalisation's sheet: the same page, laid out as its PDF
+   is so it fits one A4 page - the readings with their agreement in one table,
+   the result beside the chart. Flags in amber: shown, never a pass or a fail.
+   report_pdf repeats these colours by hand (FLAG, PREDICTED, CORRECTED). */
+.report-flags { border: 1px solid #8a3d05; padding: 8px 10px; margin-bottom: 12px; }
+.report-flags h2 { color: #8a3d05; }
+.report-flags ol { margin: 4px 0 0 18px; padding: 0; }
+.report-no-flags, .report-note { margin: 0 0 8px; font-size: 9.5pt; }
+.report-readings { font-size: 9pt; }
+.report-table .report-value { font-weight: 600; }
+.report-beside { display: grid; grid-template-columns: 40fr 60fr; gap: 12px; align-items: start; }
+.validation-sheet .report-sign { margin-top: 12mm; }
+/* The validation's labels arrive in capitals from field_validation.capitals, which keeps "nM" as
+   written - CSS capitals would print it "NM" (plan section 16, row 12). */
+.validation-sheet .report-info b, .validation-sheet .report-section h2,
+.validation-sheet .report-table th, .validation-sheet .report-stack dt { text-transform: none; }
+/* The result, label above value, as the iPad's sheet and both PDFs lay it out. */
+.report-stack { margin: 0; }
+.report-stack dt { font-family: var(--font-heading); font-size: 7.5pt; letter-spacing: .09em; color: #555a66; font-weight: 600; }
+.report-stack dd { margin: 0 0 6px; font-size: 9.5pt; font-weight: 600; }
+/* The chart, drawn on the server as SVG by _validation_chart.html. */
+.vchart { display: block; width: 100%; max-width: 760px; height: auto; }
+.vchart text { font-family: var(--font-body); font-size: 11px; fill: #555a66; }
+.vchart .vchart-name { font-family: var(--font-heading); letter-spacing: .04em; }
+.vchart .vchart-legend { fill: #1b1d24; }
+.vchart-grid { stroke: #e6e8ee; stroke-width: 1; }
+.vchart-axis { stroke: #1b1d24; stroke-width: 1; }
+.vchart-trend { stroke-width: 1.6; fill: none; }
+.vchart-predicted { stroke: #010841; fill: #010841; }
+.vchart-corrected { stroke: #1f6f8b; fill: #1f6f8b; }
+.vchart-trend.vchart-dashed { stroke-dasharray: 6 4; }
+.validation-flags ul { margin: var(--space-2) 0 0 18px; padding: 0; }
+.is-not-used td { color: var(--color-neutral-600); }
 @media print {
   .report-print { background: #fff; }
   .report-bar { display: none; }

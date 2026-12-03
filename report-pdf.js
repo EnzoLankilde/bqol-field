@@ -1,4 +1,4 @@
-/* BQOL Field - a finished service or installation report as a PDF, drawn in
+/* BQOL Field - a finished service, installation or validation report as a PDF, drawn in
    the app so Share can attach it beside the data file. It is the PDF the
    customer is sent, and the one the office keeps with `field_import --pdf`.
 
@@ -18,7 +18,7 @@
     const BOTTOM = PAGE_H - 16;
     const COLOR = {
         navy: "#010841", ink: "#1b1d24", label: "#555a66", frame: "#c9ccd6", cell: "#e1e3ea",
-        rule: "#e6e8ee", notes: "#3b3f4a", foot: "#6b6f7a", yes: "#1b5130", no: "#8a3d05",
+        rule: "#e6e8ee", notes: "#3b3f4a", foot: "#6b6f7a", yes: "#1b5130", no: "#8a3d05", teal: "#1f6f8b",
     };
     /* The fonts the platform's PDF uses, by face. app.js reads these files from
        the app's own fonts/ folder; without them the PDF falls back to Helvetica. */
@@ -31,16 +31,23 @@
     const HELVETICA = { body: ["helvetica", "normal"], bold: ["helvetica", "bold"],
         italic: ["helvetica", "italic"], heading: ["helvetica", "bold"] };
     const ADDED = " (added on the day)";
+    /* One drawing per report kind that has a PDF - app.js's KINDS names the
+       kind, this table how it is drawn. A checklist has none: it is internal. */
+    const DRAWINGS = { service: service, installation: installation, validation: validation };
 
-    /** The report as a PDF Blob. `kind` is "service" or "installation". */
+    /** The report as a PDF Blob. `kind` names its drawing in DRAWINGS; any
+        other draws as a service report, as it always has. */
     function make(sheet, kind, fonts) {
         const JsPDF = root.jspdf && root.jspdf.jsPDF;
         if (!JsPDF) throw new Error("The PDF library did not load.");
         const doc = new JsPDF({ unit: "mm", format: "a4", compress: true });
-        const ctx = { doc: doc, faces: registerFonts(doc, fonts), y: MARGIN };
-        const draw = kind === "installation" ? installation : service;
+        const ctx = { doc: doc, faces: registerFonts(doc, fonts), y: MARGIN, caps: (text) => String(text).toUpperCase() };
+        const draw = Object.prototype.hasOwnProperty.call(DRAWINGS, kind) ? DRAWINGS[kind] : service;
         const title = draw(ctx, sheet);
-        pageNumbers(ctx, `BQOL serial ${sheet.bq} · ${title}`);
+        // A validation carries its own page foot, in the document's words; the other reports use these.
+        pageNumbers(ctx, sheet.page_footer || `BQOL serial ${sheet.bq} · ${title}`, (page, total) => (sheet.page_number
+            ? root.BqolValidation.fill(sheet.page_number, { page: page, pages: total }, sheet.placeholder)
+            : `Page ${page} of ${total}`));
         doc.setProperties({ title: `${title} - BQOL ${sheet.bq}`, creator: "BQOL Field" });
         return doc.output("blob");
     }
@@ -110,6 +117,158 @@
         return "Installation report";
     }
 
+    /* The validation, on one A4 page, laid out as the platform's report_pdf.py lays it:
+       the readings and their agreement in one table, the result - label above value -
+       beside the chart, one signature line. Every word is the sheet's, written at Finish
+       from the pack's document (app.js); this only places them, labels in capitals
+       through validation.js, so "nM" stays "nM". The chart's room is
+       validation_chart.py's, in points: change one, change the other. */
+    const READINGS_SHARES = [0.12, 0.08, 0.18, 0.09, 0.09, 0.09, 0.09, 0.09, 0.08, 0.09];   // report_pdf.READINGS_WIDTHS
+    const RESULT_SHARE = 0.40;
+    const CHART_HEIGHT = 62;
+    const CHART_ROOM = { left: 52, right: 14, top: 22, bottom: 67, tick: 4, xTickText: 13, xLabelDrop: 30,
+        yTickText: 6, baseline: 3, legendTop: 46, legendStep: 13, legendLine: 22, legendGap: 5 };
+
+    function validation(ctx, sheet) {
+        ctx.caps = (text) => root.BqolValidation.capitals(text, sheet.keep_case);
+        header(ctx, sheet.title, sheet.subtitle);
+        info(ctx, sheet.info);
+        if (sheet.flag_lines.length) flagsBox(ctx, sheet.flags_heading, sheet.flag_lines);
+        else paragraphs(ctx, [sheet.no_flags]);
+        heading(ctx, sheet.readings_heading);
+        table(ctx, sheet.readings_headers.map((title, index) => ({ title: title, width: READINGS_SHARES[index] * WIDTH })),
+            sheet.readings_rows);
+        if (sheet.not_used.length) paragraphs(ctx, sheet.not_used);
+        resultBesideChart(ctx, sheet);
+        signature(ctx, sheet.signature, sheet.signed_on, 12);
+        footer(ctx, sheet.footer);
+        return sheet.title;
+    }
+
+    /** The flags, numbered, in a frame of the warning colour - a flag should stand out. */
+    function flagsBox(ctx, title, lines) {
+        const pad = 2.8;
+        const head = 11 * 1.2 * PT + 1;
+        use(ctx, "body", 9.5, COLOR.ink);
+        const wrapped = lines.map((line) => wrap(ctx, line, WIDTH - 2 * pad));
+        const count = wrapped.reduce((sum, each) => sum + each.length, 0);
+        const height = 2.1 + head + count * lineHeight(9.5) + 2.8;
+        room(ctx, height + 3.7);
+        const top = ctx.y;
+        ctx.doc.setDrawColor(COLOR.no);
+        ctx.doc.setLineWidth(0.26);
+        ctx.doc.rect(MARGIN, top, WIDTH, height);
+        use(ctx, "heading", 11, COLOR.no, 0.06);
+        write(ctx, [ctx.caps(title)], MARGIN + pad, top + 2.1, 11);
+        use(ctx, "body", 9.5, COLOR.ink);
+        let y = top + 2.1 + head;
+        wrapped.forEach((each) => {
+            write(ctx, each, MARGIN + pad, y, 9.5);
+            y += each.length * lineHeight(9.5);
+        });
+        ctx.y = top + height + 3.7;
+    }
+
+    /** The result on the left and the chart on the right, from the same top - the chart's
+        heading drawn after the result, as BactiBrain draws it. */
+    function resultBesideChart(ctx, sheet) {
+        const head = 11 * 1.2 * PT + 1;
+        const left = WIDTH * RESULT_SHARE;
+        room(ctx, head + CHART_HEIGHT);
+        const top = ctx.y;
+        use(ctx, "heading", 11, COLOR.navy, 0.06);
+        write(ctx, [ctx.caps(sheet.result_heading)], MARGIN, top, 11);
+        const below = stack(ctx, sheet.result_rows, top + head, left - 4);
+        use(ctx, "heading", 11, COLOR.navy, 0.06);
+        write(ctx, [ctx.caps(sheet.chart_heading)], MARGIN + left, top, 11);
+        const area = { left: MARGIN + left, top: top + head, width: WIDTH - left, height: CHART_HEIGHT };
+        if (sheet.chart) {
+            chart(ctx, sheet, area);
+        } else {
+            use(ctx, "body", 9.5, COLOR.label);
+            write(ctx, wrap(ctx, sheet.chart_words.empty, area.width), area.left, area.top, 9.5);
+        }
+        ctx.y = Math.max(below, top + head + CHART_HEIGHT) + 2;
+    }
+
+    /** Each label small and in capitals, its value beneath it in bold; where the stack ends. */
+    function stack(ctx, rows, top, width) {
+        let y = top;
+        rows.forEach(([label, value]) => {
+            use(ctx, "heading", 7.5, COLOR.label, 0.09);
+            write(ctx, [ctx.caps(label)], MARGIN, y, 7.5);
+            y += 7.5 * 1.2 * PT + 0.3;
+            use(ctx, "bold", 9.5, COLOR.ink);
+            const lines = wrap(ctx, value, width);
+            write(ctx, lines, MARGIN, y, 9.5);
+            y += lines.length * lineHeight(9.5) + 1.6;
+        });
+        return y;
+    }
+
+    /** The chart in `area`, from validation.js's one geometry - the one the screen's SVG uses -
+        the axes' names as written and the legend under the plot. */
+    function chart(ctx, sheet, area) {
+        const doc = ctx.doc;
+        const at = CHART_ROOM;
+        const path = root.BqolValidation.chartPath(sheet.chart, {
+            left: area.left + at.left * PT, top: area.top + at.top * PT,
+            width: area.width - (at.left + at.right) * PT, height: area.height - (at.top + at.bottom) * PT });
+        const [x0, y0] = path.origin;
+        const [x1, y1] = path.corner;
+        doc.setLineWidth(0.5 * PT);
+        doc.setDrawColor(COLOR.rule);
+        path.y_ticks.forEach((t) => doc.line(x0, t.at[1], x1, t.at[1]));
+        doc.setLineWidth(0.75 * PT);
+        doc.setDrawColor(COLOR.ink);
+        doc.line(x0, y0, x1, y0);
+        doc.line(x0, y0, x0, y1);
+        use(ctx, "body", 7, COLOR.label);
+        path.x_ticks.forEach((t) => {
+            doc.line(t.at[0], y0, t.at[0], y0 + at.tick * PT);
+            doc.text(t.label, t.at[0], y0 + at.xTickText * PT, { align: "center" });
+        });
+        path.y_ticks.forEach((t) => {
+            doc.line(x0, t.at[1], x0 - at.tick * PT, t.at[1]);
+            doc.text(t.label, x0 - at.yTickText * PT, t.at[1] + at.baseline * PT, { align: "right" });
+        });
+        use(ctx, "heading", 7.5, COLOR.label);
+        doc.text(sheet.chart_words.x, (x0 + x1) / 2, y0 + at.xLabelDrop * PT, { align: "center" });
+        doc.text(sheet.chart_words.y, x0, y1 - (at.top - 8) * PT);
+        [["predicted", COLOR.navy, false], ["corrected", COLOR.teal, true]].forEach(([key, color, dashed], row) => {
+            series(ctx, path[key], color, dashed);
+            legend(ctx, [x0, y0 + (at.legendTop + at.legendStep * row) * PT], color, dashed, sheet.chart_words.legends[row]);
+        });
+    }
+
+    const DASHES = [3 * PT, 2 * PT];
+
+    function series(ctx, drawn, color, dashed) {
+        const doc = ctx.doc;
+        doc.setDrawColor(color);
+        doc.setFillColor(color);
+        if (drawn.trend) {
+            doc.setLineWidth(PT);
+            if (dashed) doc.setLineDashPattern(DASHES, 0);
+            doc.line(drawn.trend[0][0], drawn.trend[0][1], drawn.trend[1][0], drawn.trend[1][1]);
+            doc.setLineDashPattern([], 0);
+        }
+        drawn.points.forEach(([x, y]) => doc.circle(x, y, 2.2 * PT, "F"));
+    }
+
+    /** A legend line under the plot, and its words beside it. */
+    function legend(ctx, [x, y], color, dashed, words) {
+        const doc = ctx.doc;
+        const end = x + CHART_ROOM.legendLine * PT;
+        doc.setDrawColor(color);
+        doc.setLineWidth(PT);
+        if (dashed) doc.setLineDashPattern(DASHES, 0);
+        doc.line(x, y, end, y);
+        doc.setLineDashPattern([], 0);
+        use(ctx, "body", 7.5, COLOR.ink);
+        doc.text(words, end + CHART_ROOM.legendGap * PT, y + CHART_ROOM.baseline * PT);
+    }
+
     /* ---------------------------------------------------------------- pieces */
     function use(ctx, face, size, color, spacing) {
         const [family, style] = ctx.faces[face];
@@ -175,7 +334,7 @@
             row.forEach(([label], index) => {
                 const x = MARGIN + index * column + 2.4;
                 use(ctx, "heading", 7.5, COLOR.label, 0.09);
-                write(ctx, [String(label).toUpperCase()], x, ctx.y + 1.6, 7.5);
+                write(ctx, [ctx.caps(String(label))], x, ctx.y + 1.6, 7.5);
                 use(ctx, "body", 9.5, COLOR.ink);
                 write(ctx, values[index], x, ctx.y + 1.6 + 7.5 * 1.2 * PT + 0.3, 9.5);
             });
@@ -197,7 +356,7 @@
         // Never alone at the foot of a page: room for the heading and a line under it.
         room(ctx, 11 * 1.2 * PT + 1 + 3 * lineHeight(9.5));
         use(ctx, "heading", 11, COLOR.navy, 0.06);
-        write(ctx, [text.toUpperCase()], MARGIN, ctx.y, 11);
+        write(ctx, [ctx.caps(text)], MARGIN, ctx.y, 11);
         ctx.y += 11 * 1.2 * PT + 1;
     }
 
@@ -228,7 +387,7 @@
         use(ctx, "heading", 7.5, COLOR.label, 0.09);
         let x = MARGIN;
         columns.forEach((column) => {
-            write(ctx, [String(column.title || "").toUpperCase()], x + 1.6, ctx.y + 1.1, 7.5);
+            write(ctx, [ctx.caps(String(column.title || ""))], x + 1.6, ctx.y + 1.1, 7.5);
             x += column.width;
         });
         ctx.y += 7.5 * 1.2 * PT + 2.2;
@@ -261,12 +420,14 @@
         ctx.y += 2;
     }
 
-    /** Two lines to sign on, well below the last section, as on paper. */
-    function signature(ctx, performed) {
-        room(ctx, 22 + 8);
-        ctx.y += 22;
+    /** Two lines to sign on, well below the last section, as on paper. A
+        validation's second is the date, and has less room above it. */
+    function signature(ctx, performed, second, space) {
+        const gap = space || 22;
+        room(ctx, gap + 8);
+        ctx.y += gap;
         const half = (WIDTH - 5.3) / 2;
-        [[performed, MARGIN], ["Customer signature and date", MARGIN + half + 5.3]].forEach(([text, x]) => {
+        [[performed, MARGIN], [second || "Customer signature and date", MARGIN + half + 5.3]].forEach(([text, x]) => {
             rule(ctx, x, x + half, ctx.y, COLOR.ink, 0.26);
             use(ctx, "body", 9, COLOR.label);
             write(ctx, wrap(ctx, text, half), x, ctx.y + 1, 9);
@@ -283,14 +444,14 @@
     }
 
     /** Which report and which page, at the foot of every page - a report runs to two. */
-    function pageNumbers(ctx, label) {
+    function pageNumbers(ctx, label, numbered) {
         const total = ctx.doc.getNumberOfPages();
         for (let page = 1; page <= total; page += 1) {
             ctx.doc.setPage(page);
             use(ctx, "body", 7.5, COLOR.foot);
             const y = PAGE_H - 10;
             ctx.doc.text(label, MARGIN, y, { baseline: "top" });
-            ctx.doc.text(`Page ${page} of ${total}`, MARGIN + WIDTH, y, { baseline: "top", align: "right" });
+            ctx.doc.text(numbered(page, total), MARGIN + WIDTH, y, { baseline: "top", align: "right" });
         }
     }
 

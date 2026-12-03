@@ -91,6 +91,26 @@ input[type="file"].input { padding: 10px; }
     .field-waiting td:last-child, .field-checklists td:last-child { text-align: left; }
 }
 
+/* Validation of Normalisation: the readings in a table a thumb can use, the factor large. */
+.field-check span { font-size: 16px; }
+.field-readings .input { width: 100%; min-width: 72px; }
+.field-readings td { vertical-align: top; }
+.vn-average { display: inline-block; min-width: 3ch; padding-top: 10px; font-weight: 600; }
+.vn-blank-head { margin-top: var(--space-6); }
+.vn-add { justify-content: flex-start; margin-top: var(--space-2); }
+.vn-current { font-size: 18px; font-weight: 600; min-height: 44px; display: flex; align-items: center; gap: 8px; }
+.vn-verdict { margin: var(--space-4) 0; }
+.vn-factor { font-family: var(--font-heading); font-size: 44px; line-height: 1.1; color: var(--color-text); }
+.vn-flags { margin: var(--space-2) 0 var(--space-2) 18px; padding: 0; color: var(--u-warning-fg); }
+.vn-limited { border-left: 4px solid var(--u-warning-line); padding: var(--space-2) var(--space-3); background: var(--u-warning-bg); color: var(--u-warning-fg); }
+.vn-chart-box { max-width: 760px; margin-top: var(--space-4); }
+.field-results td, .field-results th { font-size: 14px; }
+.validation-sheet .report-readings td, .validation-sheet .report-readings th { padding: 3px 4px; }
+@media (max-width: 720px) {
+    .validation-sheet .report-beside { grid-template-columns: 1fr; }
+    .validation-sheet .report-readings { display: block; overflow-x: auto; }
+}
+
 @page field-sheet { size: A4; margin: 12mm; }
 
 @media print {

@@ -16,10 +16,6 @@
     const UNPLANNED = "unplanned";
     const REVIEW_SECTION = "review";
     const TEXT_ANSWER = "text";
-    const KIND_SERVICE = "service";
-    const KIND_INSTALLATION = "installation";
-    const KIND_PARTS = "parts";
-    const KIND_TITLE = { service: "Service report", installation: "Installation report", parts: "Checklist" };
     // The key a checklist's "reports covered" message is kept under; not a pack field.
     const REPORTS_ERROR = "report_ids";
     const ACTIVITY_SECTION = "activity";
@@ -118,7 +114,7 @@
         // Phase 1 saved service reports with no kind; they are service reports.
         state.reports.forEach((record) => {
             record.kind = kindOf(record);
-            if (record.kind === KIND_PARTS) normaliseParts(record.parts);
+            kindFor(record).load(record);
         });
         exemptSentReports();
     }
@@ -140,7 +136,7 @@
     function exemptSentReports() {
         if (readStore(RULE_KEY)) return;
         state.reports.forEach((record) => {
-            if (record.kind === KIND_SERVICE && record.status === "sent") record.sent_before_checklists = true;
+            if (kindFor(record).heldByChecklist && record.status === "sent") record.sent_before_checklists = true;
         });
         writeStore(RULE_KEY, nowIso());
         saveReports();
@@ -150,10 +146,17 @@
         return Boolean(record) && typeof record === "object" && !Array.isArray(record);
     }
 
+    /** A record's kind: one in KINDS, else a service report - phase 1 saved
+        them with none. An own property only, so an odd kind such as
+        "toString" opens as a service report too, never as nothing. */
     function kindOf(record) {
-        if (record && record.kind === KIND_INSTALLATION) return KIND_INSTALLATION;
-        if (record && record.kind === KIND_PARTS) return KIND_PARTS;
-        return KIND_SERVICE;
+        const kind = record && record.kind;
+        return Object.prototype.hasOwnProperty.call(KINDS, kind) ? kind : "service";
+    }
+
+    /** The KINDS entry that says how this record is planned, drawn and shared. */
+    function kindFor(record) {
+        return KINDS[kindOf(record)];
     }
 
     function savePack(pack) {
@@ -323,14 +326,20 @@
         return own[0] || null;
     }
 
-    function draftFor(bq, kind) {
-        return state.reports.find((record) => record.bq === bq && record.status === "draft" && kindOf(record) === kind) || null;
+    /** Every record on this iPad of one kind, by its name in KINDS. */
+    function recordsOf(name) {
+        const kind = KINDS[name];
+        return state.reports.filter((record) => kindFor(record) === kind);
+    }
+
+    function draftFor(bq, name) {
+        return recordsOf(name).find((record) => record.bq === bq && record.status === "draft") || null;
     }
 
     /** A unit is installed once, so its installation report on this iPad is
         the one to go back to, whatever its status. */
     function installationRecordFor(bq) {
-        const own = state.reports.filter((record) => record.bq === bq && kindOf(record) === KIND_INSTALLATION);
+        const own = recordsOf("installation").filter((record) => record.bq === bq);
         const draft = own.find((record) => record.status === "draft");
         if (draft) return draft;
         own.sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)));
@@ -361,7 +370,7 @@
     }
 
     function startingValues(unit, kind) {
-        return kind === KIND_INSTALLATION ? installationValues(unit) : prefillValues(unit);
+        return KINDS[kind].startingValues(unit);
     }
 
     function newRecord(unit, kind) {
@@ -387,9 +396,7 @@
     }
 
     function buildReport(record) {
-        const kind = kindOf(record);
-        if (kind === KIND_PARTS) return buildPartsReport(record);
-        return kind === KIND_INSTALLATION ? buildInstallationReport(record) : buildServiceReport(record);
+        return kindFor(record).buildReport(record);
     }
 
     /** The installation data file. Every header and checklist field is
@@ -401,7 +408,7 @@
         return {
             format: REPORT_FORMAT,
             version: FORMAT_VERSION,
-            kind: KIND_INSTALLATION,
+            kind: "installation",
             bq: record.bq,
             made_at: nowIso(),
             catalogue_version: asText(installationCatalogue().version),
@@ -422,7 +429,7 @@
         return {
             format: REPORT_FORMAT,
             version: FORMAT_VERSION,
-            kind: KIND_SERVICE,
+            kind: "service",
             bq: record.bq,
             made_at: nowIso(),
             catalogue_version: asText(state.pack.catalogue.version),
@@ -432,12 +439,19 @@
         };
     }
 
-    /** The pack in hand can describe this record: the unit is in it, and an
-        installation report also needs the pack's checklist. */
+    /** The pack in hand can describe this record - each kind says how. */
     function packCovers(record) {
-        if (kindOf(record) === KIND_PARTS) return partsCovered(record);
-        if (!state.pack || !findUnit(record.bq)) return false;
-        return kindOf(record) !== KIND_INSTALLATION || Boolean(installationCatalogue());
+        return kindFor(record).covered(record);
+    }
+
+    /** A unit's report needs its unit in the pack. */
+    function unitInPack(record) {
+        return Boolean(findUnit(record.bq));
+    }
+
+    /** An installation report also needs the pack's checklist. */
+    function installationCovered(record) {
+        return unitInPack(record) && Boolean(installationCatalogue());
     }
 
     function touch(record) {
@@ -558,7 +572,7 @@
         const row = (item) => ({ text: item.text, answer: answerLabel(value(item.field)) });
         const catalogue = installationCatalogue();
         return {
-            kind: KIND_INSTALLATION,
+            kind: "installation",
             customer: orDash(unit.customer),
             bq: record.bq,
             installed_on: niceDate(value("installed_on")),
@@ -603,11 +617,11 @@
         else window.location.hash = hash;
     }
 
-    /** A checklist's form and sheet sit under Checklists; every other report
-        under Units while it is a draft, and Reports once finished. */
+    /** A kind with a tab of its own (the checklist's) sits under it; every
+        other report under Units while it is a draft, and Reports once finished. */
     function navFor(where) {
         const record = where.id ? findRecord(where.id) : null;
-        if (record && kindOf(record) === KIND_PARTS) return "checklists";
+        if (record && kindFor(record).nav) return kindFor(record).nav;
         return { report: "units", finished: "reports" }[where.name] || where.name;
     }
 
@@ -672,10 +686,7 @@
             <dl class="field-facts">
                 <dt>Made on</dt><dd>${esc(niceDate(asText(pack.made_on)))}</dd>
                 <dt>Units</dt><dd>${esc(pack.units.length)}</dd>
-                <dt>Task catalogue</dt><dd class="mono">${esc(orDash(asText(pack.catalogue.version)))}</dd>
-                <dt>Template revision</dt><dd>${esc(orDash(asText(pack.catalogue.template_revision)))}</dd>
-                <dt>Installation checklist</dt><dd>${installationSummary()}</dd>
-                <dt>Parts list</dt><dd>${partsSummary()}</dd>
+                ${eachKind((kind) => kind.packFacts())}
                 <dt>Reports on this iPad</dt><dd>${esc(state.reports.length)}</dd>
             </dl>` : `<p>No field pack is loaded yet.</p>`;
         return `<main class="shell shell-form">
@@ -691,6 +702,16 @@
                 </div>
             </div>
         </main>`;
+    }
+
+    function servicePackFacts() {
+        const catalogue = state.pack.catalogue;
+        return `<dt>Task catalogue</dt><dd class="mono">${esc(orDash(asText(catalogue.version)))}</dd>
+                <dt>Template revision</dt><dd>${esc(orDash(asText(catalogue.template_revision)))}</dd>`;
+    }
+
+    function installationPackFacts() {
+        return `<dt>Installation checklist</dt><dd>${installationSummary()}</dd>`;
     }
 
     function installationSummary() {
@@ -767,31 +788,41 @@
             <td data-th="Customer">${esc(orDash(unit.customer))}</td>
             <td data-th="Site">${esc(orDash(unit.site))}</td>
             <td data-th="Next visit">${esc(visits.length ? visits[0].label : "None planned")}</td>
-            <td data-th="Report">${record ? `${badge(record.status)} <span class="muted">${esc(KIND_TITLE[kindOf(record)])}</span>` : `<span class="muted">${DASH}</span>`}</td>
+            <td data-th="Report">${record ? `${badge(record.status)} <span class="muted">${esc(kindFor(record).title)}</span>` : `<span class="muted">${DASH}</span>`}</td>
             <td data-th=""><div class="field-actions">${unitButtons(unit)}</div></td>
         </tr>`;
     }
 
-    /** A draft resumes as the kind it is. A service report is for a planned
-        visit only: a callout is recorded on a checklist alone (Enzo,
-        2026-11-26), so a unit with no planned visit offers no new report. */
+    /** Each kind's buttons on a unit's row, in the order of KINDS. A draft
+        resumes as the kind it is. */
     function unitButtons(unit) {
-        const bq = String(unit.bq);
-        const serviceDraft = draftFor(bq, KIND_SERVICE);
+        return eachKind((kind) => kind.unitButtons(unit));
+    }
+
+    function unitButton(unit, style, action, text) {
+        return `<button class="btn ${style}" type="button"
+                data-action="${action}" data-bq="${esc(String(unit.bq))}">${esc(text)}</button>`;
+    }
+
+    /** A service report is for a planned visit only: a callout is recorded on
+        a checklist alone (Enzo, 2026-11-26), so a unit with no planned visit
+        offers no new report. */
+    function serviceButtons(unit) {
         const planned = Array.isArray(unit.open_visits) && unit.open_visits.length > 0;
-        const button = (style, action, text) => `<button class="btn ${style}" type="button"
-                data-action="${action}" data-bq="${esc(bq)}">${esc(text)}</button>`;
-        let html = "";
-        if (serviceDraft) html = button("btn-secondary", "open-unit", "Resume service draft");
-        else if (planned) html = button("btn-primary", "open-unit", "New report");
-        else html = `<span class="hint field-no-visit">No planned visit - a callout goes on a checklist</span>`;
-        const installed = installationRecordFor(bq);
+        if (draftFor(String(unit.bq), "service")) return unitButton(unit, "btn-secondary", "open-unit", "Resume service draft");
+        if (planned) return unitButton(unit, "btn-primary", "open-unit", "New report");
+        return `<span class="hint field-no-visit">No planned visit - a callout goes on a checklist</span>`;
+    }
+
+    function installationButtons(unit) {
+        const installed = installationRecordFor(String(unit.bq));
         if (installed && installed.status === "draft") {
-            html += button("btn-secondary", "open-installation", "Resume installation");
-        } else if (installed || installationOffered(unit)) {
-            html += button("btn-secondary", "open-installation", "Installation report");
+            return unitButton(unit, "btn-secondary", "open-installation", "Resume installation");
         }
-        return html;
+        if (installed || installationOffered(unit)) {
+            return unitButton(unit, "btn-secondary", "open-installation", "Installation report");
+        }
+        return "";
     }
 
     function applyUnitFilter() {
@@ -808,11 +839,11 @@
     }
 
     function openUnit(bq) {
-        const draft = draftFor(bq, KIND_SERVICE);
+        const draft = draftFor(bq, "service");
         const unit = findUnit(bq);
         const planned = unit && Array.isArray(unit.open_visits) && unit.open_visits.length > 0;
         if (!draft && !planned) return;
-        const record = draft || newRecord(unit, KIND_SERVICE);
+        const record = draft || newRecord(unit, "service");
         state.errors = {};
         go(`#report/${encodeURIComponent(record.id)}`);
     }
@@ -827,7 +858,7 @@
             return;
         }
         if (!unit || !installationOffered(unit)) return;
-        const record = newRecord(unit, KIND_INSTALLATION);
+        const record = newRecord(unit, "installation");
         state.errors = {};
         go(`#report/${encodeURIComponent(record.id)}`);
     }
@@ -857,13 +888,16 @@
     function renderForm(id) {
         const record = findRecord(id);
         if (!record) return `<main class="shell">${pageHead("", "Report not found")}<p>This report is not on this iPad any more. <a href="#reports">Back to reports</a></p></main>`;
-        if (kindOf(record) === KIND_PARTS) return renderPartsForm(record);
+        const kind = kindFor(record);
+        if (!kind.perUnit) return kind.renderForm(record);
         const unit = findUnit(record.bq);
-        const title = KIND_TITLE[kindOf(record)];
         if (!state.pack || !unit) {
-            return `<main class="shell shell-form">${pageHead(record.label, title)}<p>Unit ${esc(record.bq)} is not in the loaded field pack, so its form cannot be shown. Load the pack it came from on the <a href="#pack">Pack</a> screen.</p></main>`;
+            return `<main class="shell shell-form">${pageHead(record.label, kind.title)}<p>Unit ${esc(record.bq)} is not in the loaded field pack, so its form cannot be shown. Load the pack it came from on the <a href="#pack">Pack</a> screen.</p></main>`;
         }
-        if (kindOf(record) === KIND_INSTALLATION) return renderInstallationForm(record, unit);
+        return kind.renderForm(record, unit);
+    }
+
+    function renderServiceForm(record, unit) {
         state.currentId = record.id;
         const values = record.values;
         const count = Object.keys(state.errors).length;
@@ -1159,14 +1193,14 @@
         const record = currentRecord();
         const unit = record ? findUnit(record.bq) : null;
         if (!record || !unit || !packCovers(record)) return;
-        const isInstallation = kindOf(record) === KIND_INSTALLATION;
-        state.errors = isInstallation ? validateInstallation(record) : validate(record, unit);
+        const kind = kindFor(record);
+        state.errors = kind.validate(record, unit);
         if (Object.keys(state.errors).length) {
             render();
             return;
         }
         record.status = "finished";
-        record.sheet = isInstallation ? buildInstallationSheet(record, unit) : buildSheet(record, unit);
+        record.sheet = kind.buildSheet(record, unit);
         touch(record);
         go(`#finished/${encodeURIComponent(record.id)}`);
     }
@@ -1180,10 +1214,10 @@
         state.currentId = record.id;
         const gate = shareGate(record);
         const off = gate.ready ? "" : " disabled";
-        const back = kindOf(record) === KIND_PARTS ? `<a href="#checklists">← Checklists</a>` : `<a href="#reports">← Reports</a>`;
+        const back = kindFor(record).back;
         return `<div class="field-finished${gate.ready ? "" : " is-blocked"}">
             <div class="report-bar">
-                ${back}
+                <a href="${back.href}">${esc(back.text)}</a>
                 ${badge(record.status)}
                 <span class="spacer"></span>
                 <button class="btn btn-ghost" type="button" data-action="edit">Edit</button>
@@ -1197,9 +1231,7 @@
     }
 
     function finishedMarkup(record) {
-        const kind = kindOf(record);
-        if (kind === KIND_PARTS) return partsSheetMarkup(record.sheet);
-        return kind === KIND_INSTALLATION ? installationSheetMarkup(record.sheet) : sheetMarkup(record.sheet);
+        return kindFor(record).sheetMarkup(record.sheet);
     }
 
     /* The service and installation sheets are drawn twice: here for the screen
@@ -1311,14 +1343,12 @@
     }
 
     function reportFileName(report, record) {
-        const safe = (value) => asText(value).replace(/[^A-Za-z0-9._-]/g, "_");
-        if (report.kind === KIND_PARTS) {
-            return `parts-customer${safe(report.customer_id)}-${safe(record.parts.trip_date)}.json`;
-        }
-        if (report.kind === KIND_INSTALLATION) {
-            return `installation-${safe(report.bq)}-${safe(report.fields.installed_on)}.json`;
-        }
-        return `report-${safe(report.bq)}-${safe(report.fields.event_date)}.json`;
+        return kindFor(record).fileName(report, record);
+    }
+
+    /** A value as it may stand in a file name. */
+    function safeName(value) {
+        return asText(value).replace(/[^A-Za-z0-9._-]/g, "_");
     }
 
     /* ---------------------------------------------------------------- Share
@@ -1354,7 +1384,7 @@
         const name = reportFileName(record.report, record);
         const json = JSON.stringify(record.report, null, 2);
         const files = { list: [{ name: name, blob: new Blob([json], { type: "application/json" }) }], pdfFailed: false };
-        if (kindOf(record) === KIND_PARTS) return files;
+        if (!kindFor(record).pdf) return files;
         try {
             const blob = window.BqolReportPdf.make(record.sheet, kindOf(record), await loadPdfFonts());
             files.list.push({ name: name.replace(/\.json$/, ".pdf"), blob: blob });
@@ -1459,7 +1489,8 @@
         if (!record) return;
         record.status = "draft";
         record.sheet = null;
-        if (kindOf(record) === KIND_PARTS) record.parts.step = "lines";
+        shared.key = "";   // the files made for the finished report must never be reused: a clock second is not a new version
+        kindFor(record).reopen(record);
         state.errors = {};
         touch(record);
         go(`#report/${encodeURIComponent(record.id)}`);
@@ -1560,7 +1591,7 @@
     /** "Customer · Site, Site" - how the sheet is named in Reports. */
     function recordLabel(parts) {
         const sites = tickedSites(parts);
-        if (!sites.length) return KIND_TITLE[KIND_PARTS];
+        if (!sites.length) return KINDS.parts.title;
         return `${orDash(sites[0].customer)} · ${sites.map((site) => orDash(site.label)).join(", ")}`;
     }
 
@@ -1583,7 +1614,7 @@
        visit type a cycle visit - a callout's checklist names units only. */
 
     function checklists() {
-        return state.reports.filter((record) => kindOf(record) === KIND_PARTS && isRecord(record.parts));
+        return state.reports.filter((record) => kindFor(record).coversReports && isRecord(record.parts));
     }
 
     /** Whether the visit type is a cycle visit, which is what a service report
@@ -1594,7 +1625,7 @@
     }
 
     function fitsChecklist(parts, report) {
-        if (!report || kindOf(report) !== KIND_SERVICE || report.sent_before_checklists) return false;
+        if (!report || !kindFor(report).heldByChecklist || report.sent_before_checklists) return false;
         const day = asText((report.values || {}).event_date).trim();
         return coversReports(parts) && parts.units.indexOf(String(report.bq)) !== -1
             && day !== "" && day === asText(parts.trip_date).trim();
@@ -1636,7 +1667,7 @@
         under the bar that says why. A report sent before the rule came to
         this iPad has already gone. */
     function shareGate(record) {
-        if (kindOf(record) !== KIND_SERVICE || record.sent_before_checklists) return { ready: true, line: "" };
+        if (!kindFor(record).heldByChecklist || record.sent_before_checklists) return { ready: true, line: "" };
         const checklist = checklistOf(record);
         if (!checklist) {
             return { ready: false, line: `Share opens once this report is on a finished checklist. <a href="#checklists">Go to Checklists</a>` };
@@ -1771,7 +1802,7 @@
     function newParts() {
         if (!partsPack()) return;
         const record = {
-            id: newId(), kind: KIND_PARTS, label: KIND_TITLE[KIND_PARTS], status: "draft",
+            id: newId(), kind: "parts", label: KINDS.parts.title, status: "draft",
             updated_at: nowIso(), parts: newPartsValues(), sheet: null, report: null,
         };
         record.report = buildPartsReport(record);
@@ -1821,6 +1852,10 @@
     }
 
     /* -------- the screens */
+    function partsPackFacts() {
+        return `<dt>Parts list</dt><dd>${partsSummary()}</dd>`;
+    }
+
     function partsSummary() {
         if (!partsPack()) return "Not in this pack - no checklists";
         const pack = state.pack;
@@ -2211,7 +2246,7 @@
     /* -------- editing */
     function currentParts() {
         const record = currentRecord();
-        return record && kindOf(record) === KIND_PARTS ? record : null;
+        return record && kindFor(record).coversReports ? record : null;
     }
 
     function onPartsEdit(target, isChange) {
@@ -2418,6 +2453,14 @@
         else toLines();
     }
 
+    /** The checklist form's submit. Return in an item search box means
+        "search", never "finish the sheet". */
+    function submitPartsForm() {
+        const active = document.activeElement;
+        if (active && active.hasAttribute && active.hasAttribute("data-pick")) return;
+        submitParts();
+    }
+
     /* -------- validation: the platform's messages, word for word */
     function tripErrors(parts) {
         const errors = {};
@@ -2515,7 +2558,7 @@
         return {
             format: REPORT_FORMAT,
             version: FORMAT_VERSION,
-            kind: KIND_PARTS,
+            kind: "parts",
             customer_id: asText((customerSite(parts) || {}).customer_id),
             // The service reports this checklist covers. The platform matches
             // parts to the unit's visit on the trip date and reads this not yet.
@@ -2552,7 +2595,7 @@
         const tech = findTechnician(parts.technician_id) || {};
         const agreement = agreementOn(site, parts.trip_date);
         return {
-            kind: KIND_PARTS,
+            kind: "parts",
             customer: orDash(site.customer),
             sites: orDash(tickedSites(parts).map((each) => asText(each.label)).join(", ")),
             trip_date: niceDate(parts.trip_date),
@@ -2637,7 +2680,7 @@
             return `<main class="shell">${banners()}${head}<p>The loaded field pack has no parts list, so no checklist can be made. Load a newer pack on the <a href="#pack">Pack</a> screen.</p></main>`;
         }
         const newest = (a, b) => String(b.updated_at).localeCompare(String(a.updated_at));
-        const waiting = state.reports.filter((record) => kindOf(record) === KIND_SERVICE
+        const waiting = state.reports.filter((record) => kindFor(record).heldByChecklist
             && !record.sent_before_checklists && !checklistOf(record)).sort(newest);
         const made = checklists().sort(newest);
         return `<main class="shell">
@@ -2710,10 +2753,8 @@
     }
 
     function reportRow(record) {
-        const kind = kindOf(record);
-        const dateKey = kind === KIND_INSTALLATION ? "installed_on" : "event_date";
-        let date = record.values ? niceDate(asText(record.values[dateKey])) : DASH;
-        if (kind === KIND_PARTS) date = record.parts ? niceDate(asText(record.parts.trip_date)) : DASH;
+        const kind = kindFor(record);
+        const date = kind.dateOf(record);
         const id = esc(record.id);
         const actions = state.confirmDelete === record.id ? deleteConfirm(record) : `
             <button class="btn btn-secondary" type="button" data-action="open-report" data-id="${id}">Open</button>
@@ -2721,7 +2762,7 @@
         const place = unitPlace(record);
         return `<tr>
             <td data-th="Unit or site"><strong>${esc(record.label)}</strong>${place ? `<br><span class="muted">${esc(place)}</span>` : ""}</td>
-            <td data-th="Report">${esc(KIND_TITLE[kind])}</td>
+            <td data-th="Report">${esc(kind.title)}</td>
             <td data-th="Date">${esc(date)}</td>
             <td data-th="Status">${badge(record.status)}</td>
             <td data-th="Last changed">${esc(niceStamp(record.updated_at))}</td>
@@ -2744,12 +2785,18 @@
 
     function deleteConfirm(record) {
         let warning = record.status === "finished" ? " It has not been marked as sent." : "";
-        const losing = kindOf(record) === KIND_PARTS ? coveredReports(record).length : 0;
-        if (losing) warning += ` ${losing} service report${losing === 1 ? "" : "s"} will lose ${losing === 1 ? "its" : "their"} checklist and cannot be shared until on another.`;
+        warning += kindFor(record).deleteWarning(record);
         const id = esc(record.id);
         return `<span class="error">Delete this report? This cannot be undone.${esc(warning)}</span>
             <button class="btn btn-primary field-danger" type="button" data-action="confirm-delete" data-id="${id}">Delete</button>
             <button class="btn btn-ghost" type="button" data-action="cancel-delete">Keep it</button>`;
+    }
+
+    /** Deleting a checklist holds its reports again - it says how many. */
+    function partsDeleteWarning(record) {
+        const losing = coveredReports(record).length;
+        if (!losing) return "";
+        return ` ${losing} service report${losing === 1 ? "" : "s"} will lose ${losing === 1 ? "its" : "their"} checklist and cannot be shared until on another.`;
     }
 
     function openReport(id) {
@@ -2766,10 +2813,778 @@
         showFlash("Report deleted.");
     }
 
+    /* ---------------------------------------------------------------- validation of normalisation
+       A technician checks on site that a unit's photo unit reads as its
+       normalisation says it should, and the app works the factor out as the
+       readings are typed (BqolValidation, validation.js - the platform's own
+       rule, written a second time). Every number, limit, word and field name
+       comes from the pack's `validation` entry; this section spells none of
+       them. Its form has an id of its own, so its inputs reach it and no
+       other kind's. The record's `values` hold every field of the data file;
+       `rows_shown` is how many solution rows the form draws.
+
+       The sheet's chart is drawn here for the screen and in report-pdf.js for
+       the PDF, from the one geometry in validation.js. Change the look in one,
+       change it in the other (the platform's validation_chart.py keeps the
+       same rule). */
+    const SOURCE_PACK = "bactibrain";
+    const SOURCE_TYPED = "product_manager";
+    const APPROVE_TECHNICIAN = "technician";
+    const APPROVE_MANAGER = "product_manager";
+    /* The chart's boxes and the room around its plot, in SVG units: validation_chart.py's own
+       numbers, so the iPad lays the chart out as BactiBrain does - the legend below the plot,
+       under the axis name. Change one, change the other. */
+    const CHART_VIEW = { width: 640, height: 330, left: 52, right: 14, top: 22, bottom: 67 };
+    const SHEET_VIEW = Object.assign({}, CHART_VIEW, { width: 340, height: 260 });   // beside the result, on half an A4 page
+    const CHART_PLACE = { tick: 4, xTickText: 13, xLabelDrop: 30, yTickText: 6, baseline: 3,
+        legendTop: 46, legendStep: 13, legendLine: 22, legendGap: 5 };
+    /* The readings table's columns in print order - views.VALIDATION_READINGS_COLUMNS; each
+       one's head is the document's `head_<name>`. */
+    const READINGS_COLUMNS = ["solution", "turner", "tops", "average", "concentration",
+        "predicted", "corrected", "mean", "sd", "cv"];
+    /* Where the current factor came from, as the document's word for it. */
+    const SOURCE_WORD = { [SOURCE_PACK]: "source_bactibrain", [SOURCE_TYPED]: "source_product_manager" };
+
+    /** The pack's validation entry, or null: an older pack has none - or none of
+        the document's words - and then no validation is offered, never an error. */
+    function validationPack() {
+        const entry = state.pack && state.pack.validation;
+        if (!entry || !entry.fields || !Array.isArray(entry.fields.solutions) || !window.BqolValidation) return null;
+        if (!entry.document || !entry.document.text) return null;
+        return entry;
+    }
+
+    function validationCovered() {
+        return Boolean(validationPack());
+    }
+
+    /** Every name of the form, from the pack: the header's, then each row's. */
+    function validationFieldNames(entry) {
+        const names = Object.keys(entry.fields.header).map((key) => entry.fields.header[key]);
+        entry.fields.solutions.concat([entry.fields.blank]).forEach((row) => names.push(row.turner, ...row.tops));
+        return names;
+    }
+
+    function technicianInitials() {
+        const list = state.pack && Array.isArray(state.pack.technicians) ? state.pack.technicians : null;
+        return list ? list.map((tech) => asText(tech.initials)).filter(Boolean) : null;
+    }
+
+    /** What a new validation starts with: today, the unit's optics serial and
+        current factor from the pack, the Turner's model as the pack names it. */
+    function validationValues(unit) {
+        const entry = validationPack();
+        const header = entry.fields.header;
+        const values = {};
+        validationFieldNames(entry).forEach((name) => { values[name] = ""; });
+        const known = unit.current_factor || null;
+        values[header.performed_on] = todayIso();
+        values[header.optics_serial] = asText(unit.photosensor_serial);
+        values[header.turner_model] = asText(entry.instruments.turner);
+        values[header.current_factor] = known ? asText(known.value) : "";
+        values[header.current_factor_source] = known ? SOURCE_PACK : "";
+        return values;
+    }
+
+    function validationDay(values) {
+        const entry = validationPack();
+        return entry && values ? asText(values[entry.fields.header.performed_on]).trim() : "";
+    }
+
+    function validationResult(record) {
+        const entry = validationPack();
+        const readings = window.BqolValidation.readingsFrom(record.values, entry);
+        return { readings: readings, result: window.BqolValidation.calculate(readings, entry) };
+    }
+
+    /** The validation's data file - every field of the pack's names, as typed,
+        and what the iPad showed, for the platform to hold its own answer to. */
+    function buildValidationReport(record) {
+        const entry = validationPack();
+        const values = record.values || {};
+        const header = entry.fields.header;
+        const fields = {};
+        validationFieldNames(entry).forEach((name) => { fields[name] = asText(values[name]).trim(); });
+        if (fields[header.approval] !== APPROVE_MANAGER) fields[header.approved_by] = "";
+        const worked = validationResult(record).result;
+        return {
+            format: REPORT_FORMAT,
+            version: FORMAT_VERSION,
+            kind: "validation",
+            bq: record.bq,
+            made_at: nowIso(),
+            pack_made_on: asText(state.pack.made_on),
+            method_version: asText(entry.method_version),
+            method: Object.assign({}, entry.method),
+            template_revision: asText(entry.template_revision),
+            app_result: { factor_text: worked.factor_text, flags: worked.flags.slice() },
+            fields: fields,
+        };
+    }
+
+    function validateValidation(record) {
+        return window.BqolValidation.check(record.values, validationPack(), todayIso(), technicianInitials());
+    }
+
+    // --- the buttons
+
+    function validationButtons(unit) {
+        if (!validationCovered()) return "";
+        const resume = Boolean(draftFor(String(unit.bq), "validation"));
+        return unitButton(unit, "btn-secondary", "open-validation", resume ? "Resume validation" : "Validation");
+    }
+
+    function openValidation(bq) {
+        const unit = findUnit(bq);
+        if (!unit || !validationCovered()) return;
+        const record = draftFor(bq, "validation") || newRecord(unit, "validation");
+        state.errors = {};
+        go(`#report/${encodeURIComponent(record.id)}`);
+    }
+
+    function validationPackFacts() {
+        const entry = validationPack();
+        if (!entry) return "";   // an older pack: no row, as no button
+        return `<dt>Validation of Normalisation</dt><dd>${esc(`Method ${asText(entry.method_version)}`)}</dd>`;
+    }
+
+    // --- the form
+
+    /** How many solution rows to draw: the minimum, the ones added, and every row that holds something. */
+    function rowsShown(record, entry) {
+        let shown = Math.max(entry.min_solutions, Number(record.rows_shown) || 0);
+        entry.fields.solutions.forEach((row, index) => {
+            if ([row.turner, ...row.tops].some((name) => asText(record.values[name]).trim())) {
+                shown = Math.max(shown, index + 1);
+            }
+        });
+        return Math.min(shown, entry.max_solutions);
+    }
+
+    function renderValidationForm(record, unit) {
+        const entry = validationPack();
+        if (!entry) {
+            return `<main class="shell shell-form">${pageHead(record.label, "Validation of Normalisation")}<p>The loaded field pack has no validation, so this form cannot be shown. Load a newer pack on the <a href="#pack">Pack</a> screen.</p></main>`;
+        }
+        state.currentId = record.id;
+        const count = Object.keys(state.errors).length;
+        return `<main class="shell shell-form">
+            <div class="crumb"><a href="#units">Units</a><span>${esc(record.label)} · Validation of Normalisation</span></div>
+            ${banners()}
+            ${pageHead(`${orDash(unit.customer)} · ${orDash(unit.site)}`, "Validation of Normalisation", "Required fields marked ∗")}
+            ${count ? `<div class="form-error-summary">Nothing was saved. Check the ${count} field${count === 1 ? "" : "s"} marked below.</div>` : ""}
+            <form id="validation-form" novalidate autocomplete="off">
+                ${validationUnitSection(record, entry)}
+                ${validationReadingsSection(record, entry)}
+                <div class="form-section">
+                    <h3>Result</h3>
+                    <div id="validation-results">${validationResultsMarkup(record, entry)}</div>
+                </div>
+                <div class="form-section">
+                    <h3>Approval</h3>
+                    <div id="validation-approval">${validationApprovalMarkup(record, entry)}</div>
+                </div>
+                <div class="form-actions">
+                    <button class="btn btn-primary" type="submit">Finish</button>
+                    <a class="btn btn-ghost" href="#units">Back to units</a>
+                    <span class="spacer label">Saved on this iPad as you type.</span>
+                </div>
+            </form>
+        </main>`;
+    }
+
+    function validationHeaderBox(entry, record, key, label, extra) {
+        const name = entry.fields.header[key];
+        return `<div class="field">
+            <label for="${esc(name)}">${esc(label)} ∗</label>
+            ${textInput(name, asText(record.values[name]), `id="${esc(name)}" ${extra || ""}`)}
+            ${note(name, "")}
+        </div>`;
+    }
+
+    function validationUnitSection(record, entry) {
+        return `<div class="form-section">
+            <h3>The unit</h3>
+            <div class="cols cols-2">
+                ${validationHeaderBox(entry, record, "performed_on", "Date", `type="date" max="${todayIso()}"`)}
+                ${validationWhoField(entry, record.values)}
+            </div>
+            <div class="cols cols-2">
+                ${validationHeaderBox(entry, record, "optics_serial", "Optics serial")}
+                ${validationHeaderBox(entry, record, "turner_model", "Turner model")}
+            </div>
+            ${validationCurrentFactor(record, entry)}
+        </div>`;
+    }
+
+    /** Who made it: a choice from the pack's technicians, posting initials; with no list, a box. */
+    function validationWhoField(entry, values) {
+        const name = entry.fields.header.performed_by;
+        const people = (state.pack && Array.isArray(state.pack.technicians) ? state.pack.technicians : [])
+            .filter((tech) => asText(tech.initials));
+        if (!people.length) {
+            return `<div class="field"><label for="${esc(name)}">Performed by ∗</label>
+                ${textInput(name, asText(values[name]), `id="${esc(name)}"`)}${note(name, "")}</div>`;
+        }
+        const options = people.map((tech) => `<option value="${esc(tech.initials)}"${values[name] === tech.initials ? " selected" : ""}>${esc(tech.name)} (${esc(tech.initials)})</option>`).join("");
+        return `<div class="field"><label for="${esc(name)}">Performed by ∗</label>
+            <select class="${inputClass(name)}" id="${esc(name)}" name="${esc(name)}"><option value="">${DASH}</option>${options}</select>
+            ${note(name, "")}</div>`;
+    }
+
+    /** The factor the unit is programmed to: the pack's, read-only; or, when the
+        pack has none, a box for the number the Product Manager gives. */
+    function validationCurrentFactor(record, entry) {
+        const header = entry.fields.header;
+        const known = (findUnit(record.bq) || {}).current_factor;
+        if (record.values[header.current_factor_source] === SOURCE_PACK && known) {
+            const day = known.taken_on ? `, reading of ${niceDate(asText(known.taken_on))}` : "";
+            return `<div class="field">
+                <div class="label">Current factor</div>
+                <div class="vn-current">${esc(asText(known.value))} <span class="muted">· ${esc(entry.sources[SOURCE_PACK])}${esc(day)}</span></div>
+            </div>`;
+        }
+        return `<div class="field">
+            <label for="${esc(header.current_factor)}">Current factor</label>
+            ${textInput(header.current_factor, asText(record.values[header.current_factor]), `id="${esc(header.current_factor)}" inputmode="decimal"`)}
+            ${note(header.current_factor, "Not in BactiBrain yet. Ask the Product Manager - they look it up in SharePoint. Without it the validation is finished as not approved, and the factor can be added afterwards with Edit.")}
+        </div>`;
+    }
+
+    function validationBox(name, record) {
+        const error = state.errors[name];
+        return `<input class="${inputClass(name)}" id="${esc(name)}" name="${esc(name)}" value="${esc(asText(record.values[name]))}" inputmode="decimal" aria-label="${esc(name)}">${error ? `<div class="error">${esc(error)}</div>` : ""}`;
+    }
+
+    function validationReadingsSection(record, entry) {
+        const shown = rowsShown(record, entry);
+        const rows = entry.fields.solutions.slice(0, shown)
+            .map((names, index) => validationRow(record, names, index, shown, entry)).join("");
+        const tops = entry.fields.blank.tops.map((name, index) => `<th>Top ${index + 1}</th>`).join("");
+        const blank = entry.fields.blank;
+        const readingsError = state.errors[entry.fields.readings];
+        return `<div class="form-section">
+            <h3>Solutions</h3>
+            <p class="hint">Per solution: the Turner reading and the unit's first ${esc(entry.top_values)} top values. The app averages the top values.</p>
+            ${readingsError ? `<div class="error">${esc(readingsError)}</div>` : ""}
+            <div class="table-wrap"><table class="table responsive field-readings">
+                <thead><tr><th>Solution</th><th>Turner</th>${tops}<th>MKL-2 average</th><th></th></tr></thead>
+                <tbody>${rows}</tbody>
+            </table></div>
+            ${shown < entry.max_solutions ? `<div class="field-actions vn-add"><button class="btn btn-secondary" type="button" data-action="add-solution">Add a solution</button></div>` : ""}
+            <h3 class="vn-blank-head">Blank (optional)</h3>
+            <p class="hint">All four values, or none.</p>
+            <div class="table-wrap"><table class="table responsive field-readings">
+                <thead><tr><th>Turner</th>${tops}<th>MKL-2 average</th></tr></thead>
+                <tbody><tr>
+                    <td data-th="Turner">${validationBox(blank.turner, record)}</td>
+                    ${blank.tops.map((name, i) => `<td data-th="Top ${i + 1}">${validationBox(name, record)}</td>`).join("")}
+                    <td data-th="MKL-2 average"><span id="vn-avg-blank" class="vn-average"></span></td>
+                </tr></tbody>
+            </table></div>
+        </div>`;
+    }
+
+    function validationRow(record, names, index, shown, entry) {
+        const removable = index >= entry.min_solutions && index < shown;
+        return `<tr>
+            <td data-th="Solution"><strong>${index + 1}</strong></td>
+            <td data-th="Turner">${validationBox(names.turner, record)}</td>
+            ${names.tops.map((name, i) => `<td data-th="Top ${i + 1}">${validationBox(name, record)}</td>`).join("")}
+            <td data-th="MKL-2 average"><span id="vn-avg-${index}" class="vn-average"></span></td>
+            <td data-th="">${removable ? `<button class="btn btn-ghost" type="button" data-action="remove-solution" data-row="${index}">Remove</button>` : ""}</td>
+        </tr>`;
+    }
+
+    function addSolution() {
+        const record = currentRecord();
+        const entry = validationPack();
+        if (!record || !entry) return;
+        record.rows_shown = Math.min(rowsShown(record, entry) + 1, entry.max_solutions);
+        touch(record);
+        render();
+    }
+
+    /** Remove a row: the ones after it move up and the last one empties. */
+    function removeSolution(index) {
+        const record = currentRecord();
+        const entry = validationPack();
+        if (!record || !entry || index < entry.min_solutions) return;
+        const rows = entry.fields.solutions;
+        const shown = rowsShown(record, entry);
+        for (let at = index; at < rows.length; at += 1) {
+            const here = [rows[at].turner, ...rows[at].tops];
+            const next = rows[at + 1] ? [rows[at + 1].turner, ...rows[at + 1].tops] : null;
+            here.forEach((name, part) => { record.values[name] = next ? asText(record.values[next[part]]) : ""; });
+        }
+        record.rows_shown = Math.max(entry.min_solutions, shown - 1);
+        state.errors = {};
+        touch(record);
+        render();
+    }
+
+    // --- the result, redrawn alone as the readings are typed
+
+    function validationResultsMarkup(record, entry) {
+        const { readings, result } = validationResult(record);
+        if (!readings.solutions.length) return `<p class="hint">Type the readings to see the factor.</p>`;
+        const shown = window.BqolValidation.display(result, entry);
+        const rows = shown.points.map((p) => `<tr>
+            <td data-th="Solution">${esc(p.position)}</td><td data-th="MKL-2">${esc(orDash(p.mkl2))}</td>
+            <td data-th="Conc. (nM)">${esc(orDash(p.concentration))}</td><td data-th="Predicted">${esc(orDash(p.predicted))}</td>
+            <td data-th="Corrected">${esc(orDash(p.corrected))}</td><td data-th="Mean">${esc(orDash(p.mean))}</td>
+            <td data-th="SD">${esc(orDash(p.stdev))}</td><td data-th="CV (%)">${esc(orDash(p.cv))}</td>
+            <td data-th="Used">${esc(p.dropped || "Yes")}</td></tr>`).join("");
+        const table = `<div class="table-wrap"><table class="table responsive field-results">
+            <thead><tr><th>Solution</th><th>MKL-2</th><th>Conc. (nM)</th><th>Predicted</th><th>Corrected</th><th>Mean</th><th>SD</th><th>CV (%)</th><th>Used</th></tr></thead>
+            <tbody>${rows}</tbody></table></div>`;
+        if (shown.problems.length) {
+            return `${table}${shown.problems.map((words) => `<div class="error">${esc(words)}</div>`).join("")}`;
+        }
+        return `${table}${validationVerdictMarkup(shown, entry)}
+            <div class="vn-chart-box">${validationChartMarkup(window.BqolValidation.labelled(result.chart, entry), validationChartWords(entry, shown))}</div>`;
+    }
+
+    /** The factor large, what it is compared with, the flags in the pack's words, and each line's legend. */
+    function validationVerdictMarkup(shown, entry) {
+        const current = shown.current_factor ? `${shown.current_factor}, a change of ${orDash(shown.change)}` : "not known";
+        const legends = validationChartWords(entry, shown).legends;
+        const lines = [shown.predicted_line, shown.corrected_line]
+            .map((line, row) => (line ? `<div class="muted">${esc(legends[row])}</div>` : ""));
+        return `<div class="vn-verdict">
+            <div class="label">New normalisation factor</div>
+            <div class="vn-factor">${esc(shown.factor)}</div>
+            <div class="muted">Current factor: ${esc(current)}</div>
+            ${shown.flags.length ? `<ul class="vn-flags">${shown.flags.map((words) => `<li>${esc(words)}</li>`).join("")}</ul>` : ""}
+            ${lines.join("")}
+        </div>`;
+    }
+
+    // --- the chart: SVG on screen, drawn from validation.js's one geometry
+
+    function at2(value) {
+        return value.toFixed(2);
+    }
+
+    /** The chart's words for one result, from the document: the axes' names, what it shows,
+        and a legend per line - its equation, and its R² where there is one. */
+    function validationChartWords(entry, shown) {
+        const say = (key, values) => window.BqolValidation.documentText(entry, key, values);
+        const legend = (name, line) => {
+            if (!line || !line.equation) return name;
+            return line.r2 ? say("legend_with_r2", { name: name, equation: line.equation, r2: line.r2 })
+                : say("legend", { name: name, equation: line.equation });
+        };
+        return {
+            x: say("chart_x"), y: say("chart_y"), description: say("chart_description"), empty: say("chart_empty"),
+            legends: [legend(say("chart_predicted"), shown.predicted_line), legend(say("chart_corrected"), shown.corrected_line)],
+        };
+    }
+
+    /** The chart as SVG, in the platform's own look (`.vchart` in bqol-service.css):
+        predicted solid, corrected dashed, the legend under the axis name. `words` is
+        `validationChartWords`'s. No chart - too few solutions - is a line saying so.
+        No xmlns - it is inline in the page. */
+    function validationChartMarkup(chart, words, view) {
+        if (!chart) return `<p class="muted">${esc(words.empty)}</p>`;
+        view = view || CHART_VIEW;
+        const path = window.BqolValidation.chartPath(chart, {
+            left: view.left, top: view.top, width: view.width - view.left - view.right,
+            height: view.height - view.top - view.bottom });
+        const [x0, y0] = path.origin;
+        const [x1, y1] = path.corner;
+        const at = CHART_PLACE;
+        const grid = path.y_ticks.map((t) => `<line class="vchart-grid" x1="${at2(x0)}" y1="${at2(t.at[1])}" x2="${at2(x1)}" y2="${at2(t.at[1])}"/>`).join("");
+        const xTicks = path.x_ticks.map((t) => `<line class="vchart-axis" x1="${at2(t.at[0])}" y1="${at2(t.at[1])}" x2="${at2(t.at[0])}" y2="${at2(t.at[1] + at.tick)}"/><text x="${at2(t.at[0])}" y="${at2(t.at[1] + at.xTickText)}" text-anchor="middle">${esc(t.label)}</text>`).join("");
+        const yTicks = path.y_ticks.map((t) => `<line class="vchart-axis" x1="${at2(t.at[0])}" y1="${at2(t.at[1])}" x2="${at2(t.at[0] - at.tick)}" y2="${at2(t.at[1])}"/><text x="${at2(t.at[0] - at.yTickText)}" y="${at2(t.at[1] + at.baseline)}" text-anchor="end">${esc(t.label)}</text>`).join("");
+        const series = [["predicted", false], ["corrected", true]].map(([key, dashed], row) => validationSeriesMarkup(
+            path[key], { key: key, dashed: dashed, row: row, origin: [x0, y0], words: words.legends[row] })).join("");
+        return `<svg class="vchart" viewBox="0 0 ${view.width} ${view.height}" role="img" aria-label="${esc(words.description)}">
+            ${grid}
+            <line class="vchart-axis" x1="${at2(x0)}" y1="${at2(y0)}" x2="${at2(x1)}" y2="${at2(y0)}"/>
+            <line class="vchart-axis" x1="${at2(x0)}" y1="${at2(y0)}" x2="${at2(x0)}" y2="${at2(y1)}"/>
+            ${xTicks}${yTicks}
+            <text class="vchart-name" x="${at2((x0 + x1) / 2)}" y="${at2(y0 + at.xLabelDrop)}" text-anchor="middle">${esc(words.x)}</text>
+            <text class="vchart-name" x="${at2(x0)}" y="${at2(y1 - (view.top - 8))}">${esc(words.y)}</text>
+            ${series}
+        </svg>`;
+    }
+
+    /** One line's points and trend, and its legend below the plot - where no point can reach it. */
+    function validationSeriesMarkup(drawn, how) {
+        const look = `vchart-${how.key}${how.dashed ? " vchart-dashed" : ""}`;
+        const trend = drawn.trend
+            ? `<line class="vchart-trend ${look}" x1="${at2(drawn.trend[0][0])}" y1="${at2(drawn.trend[0][1])}" x2="${at2(drawn.trend[1][0])}" y2="${at2(drawn.trend[1][1])}"/>` : "";
+        const dots = drawn.points.map(([x, y]) => `<circle class="vchart-point vchart-${how.key}" cx="${at2(x)}" cy="${at2(y)}" r="3.5"/>`).join("");
+        const y = how.origin[1] + CHART_PLACE.legendTop + CHART_PLACE.legendStep * how.row;
+        const left = how.origin[0];
+        const end = left + CHART_PLACE.legendLine;
+        return `${trend}${dots}
+            <line class="vchart-trend ${look}" x1="${at2(left)}" y1="${at2(y)}" x2="${at2(end)}" y2="${at2(y)}"/>
+            <text class="vchart-legend" x="${at2(end + CHART_PLACE.legendGap)}" y="${at2(y + CHART_PLACE.baseline)}">${esc(how.words)}</text>`;
+    }
+
+    // --- the approval
+
+    function validationApprovalMarkup(record, entry) {
+        const header = entry.fields.header;
+        const values = record.values;
+        const { result } = validationResult(record);
+        const limited = result.needs_product_manager;
+        const reason = result.current_factor === null ? entry.messages.technician_no_current : entry.words.flags.change_over_limit;
+        const choice = Object.keys(entry.approvals).map((code) => {
+            const off = code === APPROVE_TECHNICIAN && limited ? " disabled" : "";
+            const words = code === APPROVE_TECHNICIAN ? `Approved by me (${values[header.performed_by] || DASH})` : entry.approvals[code];
+            return `<label class="field-check"><input type="radio" name="${esc(header.approval)}" value="${esc(code)}"${values[header.approval] === code ? " checked" : ""}${off}><span>${esc(words)}</span></label>`;
+        }).join("");
+        return `${limited ? `<p class="hint vn-limited">${esc(reason)} Contact the Product Manager.</p>` : ""}
+            <div class="field">${choice}${note(header.approval, "")}</div>
+            <div class="field">
+                <label for="${esc(header.approved_by)}">The Product Manager's name</label>
+                ${textInput(header.approved_by, asText(values[header.approved_by]), `id="${esc(header.approved_by)}"`)}
+                ${note(header.approved_by, "Only for an approval by the Product Manager.")}
+            </div>`;
+    }
+
+    /** An input in the validation's form: stored as typed, then the result (and,
+        while the readings or the current factor change, the approval) redrawn
+        alone, so the keyboard stays. */
+    function onValidationEdit(target) {
+        const record = currentRecord();
+        const entry = validationPack();
+        if (!record || !entry || !target.name) return;
+        const header = entry.fields.header;
+        record.values[target.name] = target.value;
+        if (target.name === header.current_factor) {
+            record.values[header.current_factor_source] = target.value.trim() ? SOURCE_TYPED : "";
+        }
+        touch(record);
+        refreshValidation(record, entry, target.name);
+    }
+
+    function refreshValidation(record, entry, typed) {
+        const header = entry.fields.header;
+        const results = document.getElementById("validation-results");
+        if (results) results.innerHTML = validationResultsMarkup(record, entry);
+        const quiet = [header.approved_by, header.approval, header.optics_serial, header.turner_model, header.performed_on];
+        const approval = document.getElementById("validation-approval");
+        if (approval && quiet.indexOf(typed) < 0) approval.innerHTML = validationApprovalMarkup(record, entry);
+        refreshAverages(record, entry);
+    }
+
+    /** Each row's average, as it is computed - beside the boxes it comes from. */
+    function refreshAverages(record, entry) {
+        const { readings, result } = validationResult(record);
+        const shown = window.BqolValidation.display(result, entry);
+        entry.fields.solutions.forEach((names, index) => {
+            const cell = document.getElementById(`vn-avg-${index}`);
+            const found = readings.solutions.findIndex((typed) => typed.position === index + 1);
+            if (cell) cell.textContent = found >= 0 ? shown.points[found].mkl2 : "";
+        });
+        const blank = document.getElementById("vn-avg-blank");
+        if (blank) blank.textContent = shown.blank ? shown.blank.mkl2 : "";
+    }
+
+    // --- the sheet, frozen at Finish
+    // Every word of the paper is written here, once, from the pack's document (plan
+    // section 16): the screen's sheet and report-pdf.js only place what this wrote, in
+    // BactiBrain's order - so the two papers read alike, and a newer pack never rewords
+    // a finished one.
+
+    /** The finished validation as its paper: head, readings, result and chart, foot. */
+    function buildValidationSheet(record, unit) {
+        const entry = validationPack();
+        const worked = validationResult(record);
+        const typed = (key) => asText(record.values[entry.fields.header[key]]).trim();
+        const c = {
+            record: record, unit: unit, entry: entry, worked: worked, typed: typed,
+            shown: window.BqolValidation.display(worked.result, entry),
+            say: (key, values) => window.BqolValidation.documentText(entry, key, values),
+            day: niceDate(typed("performed_on")), by: orDash(typed("performed_by")),
+        };
+        return Object.assign({ kind: "validation", bq: record.bq }, validationSheetHead(c),
+            validationSheetReadings(c), validationSheetResult(c), validationSheetFoot(c));
+    }
+
+    /** The title, the info cells in print order, and the flags - plain for the screen's list, numbered for the PDF's box. */
+    function validationSheetHead(c) {
+        const say = c.say;
+        const instruments = say("instruments", { turner: orDash(c.typed("turner_model")),
+            unit: orDash(asText(c.entry.instruments.unit)) });
+        return {
+            keep_case: c.entry.document.keep_case.slice(), placeholder: c.entry.document.placeholder,
+            title: say("title"), subtitle: say("subtitle", { bq: c.record.bq, date: c.day }),
+            info: [[say("label_customer"), orDash(c.unit.customer)],
+                [say("label_serials"), say("serials", { bq: c.record.bq, customer_serial: orDash(c.unit.customer_serial) })],
+                [say("label_placement"), orDash(c.unit.placement)], [say("label_site"), orDash(c.unit.site)],
+                [say("label_date"), c.day], [say("label_performed_by"), c.by],
+                [say("label_optics_serial"), orDash(c.typed("optics_serial"))], [say("label_instruments"), instruments]],
+            flags_heading: say("heading_flags"), flags: c.shown.flags.slice(),
+            flag_lines: c.shown.flags.map((text, index) => say("numbered", { n: index + 1, text: text })),
+            no_flags: say("no_flags"),
+        };
+    }
+
+    /** One table: a row per solution typed, its agreement beside it, then the blank; why a solution was not used, beneath. */
+    function validationSheetReadings(c) {
+        const say = c.say;
+        const names = c.worked.readings.solutions.map((typed) => say("row_solution", { n: typed.position }));
+        const reasons = c.worked.result.points.map((point) => asText(c.entry.words.reasons[point.dropped]));
+        return {
+            readings_heading: say("heading_readings"),
+            readings_headers: READINGS_COLUMNS.map((name) => say(`head_${name}`, { optics_serial: orDash(c.typed("optics_serial")) })),
+            readings_rows: validationReadingRows(c, names, reasons),
+            not_used: names.map((name, index) => (reasons[index] ? say("not_used", { row: name, reason: reasons[index] }) : ""))
+                .filter(Boolean),
+        };
+    }
+
+    function validationReadingRows(c, names, reasons) {
+        const separator = c.entry.document.text.tops_separator;
+        const rows = c.worked.readings.solutions.map((typed, index) => {
+            const p = c.shown.points[index];
+            const spread = p.mean ? [p.mean, p.stdev, p.cv] : [DASH, DASH, DASH];
+            const name = reasons[index] ? c.say("row_not_used", { row: names[index] }) : names[index];
+            return [name, typed.turner, typed.tops.join(separator), orDash(p.mkl2), orDash(p.concentration),
+                orDash(p.predicted), orDash(p.corrected)].concat(spread);
+        });
+        const blank = c.worked.readings.blank;
+        if (blank === null) return rows;
+        const worked = c.shown.blank || {};
+        return rows.concat([[c.say("row_blank"), blank.turner, blank.tops.join(separator), orDash(worked.mkl2),
+            DASH, DASH, orDash(worked.corrected), DASH, DASH, DASH]]);
+    }
+
+    /** The result, label above value, and the chart with its words. */
+    function validationSheetResult(c) {
+        return {
+            result_heading: c.say("heading_result"), result_rows: validationResultRows(c),
+            chart_heading: c.say("heading_chart"),
+            chart: c.worked.result.chart ? window.BqolValidation.labelled(c.worked.result.chart, c.entry) : null,
+            chart_words: validationChartWords(c.entry, c.shown),
+        };
+    }
+
+    /** The factor, what it is compared with, the change, R² - a dash each with two solutions - and the approval. */
+    function validationResultRows(c) {
+        const say = c.say;
+        const shown = c.shown;
+        const r2 = (line) => (line && line.r2) || DASH;
+        const fit = say("r2_value", { predicted: r2(shown.predicted_line), corrected: r2(shown.corrected_line) });
+        return [[say("label_factor"), orDash(shown.factor)], [say("label_current"), validationCurrentText(c)],
+            [say("label_change"), signedChange(shown.change)], [say("label_r2"), fit],
+            [say("label_approval"), validationApprovalText(c)]];
+    }
+
+    /** "0.60 (from BactiBrain)" - the factor as the calculation reads it, not as typed - or "Not known" alone. */
+    function validationCurrentText(c) {
+        const value = c.shown.current_factor;
+        if (!value) return c.say("no_current");
+        const source = SOURCE_WORD[c.typed("current_factor_source")];
+        return source ? c.say("current_with_source", { value: value, source: c.say(source) }) : value;
+    }
+
+    /** A change with its sign, as BactiBrain prints it (views._signed_change): "+0.04", "-0.27", "0.00". */
+    function signedChange(text) {
+        if (!text) return DASH;
+        const bare = text.replace(/^[0.]+/, "").replace(/[0.]+$/, "");
+        return text.charAt(0) === "-" || !bare ? text : `+${text}`;
+    }
+
+    /** "Approved by the technician (TT)", "Approved by the Product Manager (A. Manager)" - or "Not approved" alone. */
+    function validationApprovalText(c) {
+        const code = c.typed("approval");
+        const words = asText(c.entry.approvals[code]) || code;
+        const named = { [APPROVE_TECHNICIAN]: c.typed("performed_by"), [APPROVE_MANAGER]: c.typed("approved_by") }[code];
+        return named ? c.say("approval_named", { approval: words, name: named }) : words;
+    }
+
+    /** The signature, the footer with the method's constants, and each page's foot. */
+    function validationSheetFoot(c) {
+        const say = c.say;
+        const title = say("title");
+        const method = c.entry.method;
+        const constants = Object.keys(method)
+            .map((key) => say("constant", { label: say(`constant_${key}`), value: asText(method[key]) }))
+            .join(c.entry.document.text.constants_separator);
+        return {
+            signature: say("signed_by", { name: c.by }), signed_on: say("signed_on", { date: c.day }),
+            footer: say("footer", { title: title, template: orDash(asText(c.entry.template_revision)),
+                method: orDash(asText(c.entry.method_version)), constants: constants }),
+            page_footer: say("page_footer", { bq: c.record.bq, title: title }),
+            page_number: c.entry.document.text.page_number,
+        };
+    }
+
+    /** The sheet on screen and in print: it places what `buildValidationSheet` wrote, labels in
+        capitals by text - never by CSS, which would print "nM" as "NM". */
+    function validationSheetMarkup(sheet) {
+        const caps = (text) => esc(window.BqolValidation.capitals(text, sheet.keep_case));
+        const flags = sheet.flags.length
+            ? `<section class="report-section report-flags"><h2>${caps(sheet.flags_heading)}</h2><ol>${sheet.flags.map((words) => `<li>${esc(words)}</li>`).join("")}</ol></section>`
+            : `<p class="report-no-flags">${esc(sheet.no_flags)}</p>`;
+        const result = sheet.result_rows.map(([label, value]) => `<dt>${caps(label)}</dt><dd class="report-value">${esc(value)}</dd>`).join("");
+        return `<article class="report-sheet field-sheet validation-sheet">
+            <header class="report-head">
+                <span class="brand-text">BactiQuant</span>
+                <div class="title"><h1>${esc(sheet.title)}</h1><div>${esc(sheet.subtitle)}</div></div>
+            </header>
+            <section class="report-info">${sheet.info.map(([label, value]) => `<div><b>${caps(label)}</b>${esc(value)}</div>`).join("")}</section>
+            ${flags}
+            ${validationReadingsTable(sheet, caps)}
+            <section class="report-beside">
+                <div class="report-section"><h2>${caps(sheet.result_heading)}</h2><dl class="report-stack">${result}</dl></div>
+                <div class="report-section"><h2>${caps(sheet.chart_heading)}</h2>${validationChartMarkup(sheet.chart, sheet.chart_words, SHEET_VIEW)}</div>
+            </section>
+            <section class="report-sign"><div>${esc(sheet.signature)}</div><div>${esc(sheet.signed_on)}</div></section>
+            <footer class="report-foot"><span>${esc(sheet.footer)}</span></footer>
+        </article>`;
+    }
+
+    function validationReadingsTable(sheet, caps) {
+        const head = sheet.readings_headers.map((words) => `<th>${caps(words)}</th>`).join("");
+        const rows = sheet.readings_rows.map((cells) => `<tr>${cells.map((cell) => `<td>${esc(cell)}</td>`).join("")}</tr>`).join("");
+        return `<section class="report-section">
+            <h2>${caps(sheet.readings_heading)}</h2>
+            <table class="report-table report-readings"><thead><tr>${head}</tr></thead><tbody>${rows}</tbody></table>
+            ${sheet.not_used.map((line) => `<p class="report-note">${esc(line)}</p>`).join("")}
+        </section>`;
+    }
+
+    /* ---------------------------------------------------------------- the report kinds
+       Everything that differs between a service report, an installation
+       report, a checklist and a validation. A new kind is one entry here and its own
+       functions - nothing outside this table asks which kind a record is.
+       Declared before ACTIONS, which is built from it as the app loads; an
+       entry names only function declarations, so none is read before it exists. */
+    const KIND_DEFAULTS = {
+        perUnit: true,             // the record has a unit (bq, label, values)
+        formId: "report-form",     // the <form> its fields live in
+        onEdit: onFormEdit,        // (target, isChange) - an input or change in that form
+        submit: finish,            // () - the form's submit
+        pdf: true,                 // Share adds the report-pdf.js PDF to the data file
+        heldByChecklist: false,    // Share, Print and Mark as sent wait for a finished checklist
+        coversReports: false,      // the kind IS the checklist that releases held reports
+        back: { href: "#reports", text: "← Reports" },   // the finished report's back link
+        nav: "",                   // a tab that always owns its pages, or "" to follow the route
+        actions: {},               // data-action name → handler, merged into ACTIONS
+        unitButtons: () => "",     // (unit) → its buttons on the Units row
+        load: () => {},            // (record) - bring a record saved by an older app up to date
+        reopen: () => {},          // (record) - Edit on a finished report
+        deleteWarning: () => "",   // (record) → added to "Delete this report?"
+        packFacts: () => "",       // () → <dt>/<dd> rows on the Pack screen
+        // Every kind also names: title; covered (record) → the pack can describe
+        // it; renderForm; buildReport (record) → the data file; fileName (report,
+        // record); dateOf (record); sheetMarkup (sheet) → html. A kind of a unit
+        // also: startingValues (unit), validate (record, unit) and buildSheet
+        // (record, unit), which `finish` calls.
+    };
+
+    const KINDS = {
+        service: Object.assign({}, KIND_DEFAULTS, {
+            title: "Service report",
+            startingValues: prefillValues,
+            covered: unitInPack,
+            renderForm: renderServiceForm,
+            validate: validate,
+            buildSheet: buildSheet,
+            sheetMarkup: sheetMarkup,
+            buildReport: buildServiceReport,
+            fileName: (report) => `report-${safeName(report.bq)}-${safeName(report.fields.event_date)}.json`,
+            dateOf: (record) => (record.values ? niceDate(asText(record.values.event_date)) : DASH),
+            heldByChecklist: true,
+            unitButtons: serviceButtons,
+            actions: { "open-unit": (el) => openUnit(el.getAttribute("data-bq")) },
+            packFacts: servicePackFacts,
+        }),
+        installation: Object.assign({}, KIND_DEFAULTS, {
+            title: "Installation report",
+            startingValues: installationValues,
+            covered: installationCovered,
+            renderForm: renderInstallationForm,
+            validate: (record) => validateInstallation(record),
+            buildSheet: buildInstallationSheet,
+            sheetMarkup: installationSheetMarkup,
+            buildReport: buildInstallationReport,
+            fileName: (report) => `installation-${safeName(report.bq)}-${safeName(report.fields.installed_on)}.json`,
+            dateOf: (record) => (record.values ? niceDate(asText(record.values.installed_on)) : DASH),
+            unitButtons: installationButtons,
+            actions: { "open-installation": (el) => openInstallation(el.getAttribute("data-bq")) },
+            packFacts: installationPackFacts,
+        }),
+        parts: Object.assign({}, KIND_DEFAULTS, {
+            title: "Checklist",
+            perUnit: false,
+            formId: "parts-form",
+            onEdit: onPartsEdit,
+            submit: submitPartsForm,
+            covered: partsCovered,
+            renderForm: renderPartsForm,
+            sheetMarkup: partsSheetMarkup,
+            buildReport: buildPartsReport,
+            fileName: (report, record) => `parts-customer${safeName(report.customer_id)}-${safeName(record.parts.trip_date)}.json`,
+            dateOf: (record) => (record.parts ? niceDate(asText(record.parts.trip_date)) : DASH),
+            pdf: false,             // internal: its data file alone
+            coversReports: true,
+            back: { href: "#checklists", text: "← Checklists" },
+            nav: "checklists",
+            load: (record) => normaliseParts(record.parts),
+            reopen: (record) => { record.parts.step = "lines"; },
+            deleteWarning: partsDeleteWarning,
+            actions: {
+                "new-parts": newParts,
+                "parts-start": toStart,
+                "add-row": (el) => addRow(el.getAttribute("data-kind")),
+                "remove-row": (el) => removeRow(Number(el.getAttribute("data-row"))),
+                "row-all": (el) => allUnits(Number(el.getAttribute("data-row"))),
+                "pick-item": pickItem,
+            },
+            packFacts: partsPackFacts,
+        }),
+        validation: Object.assign({}, KIND_DEFAULTS, {
+            title: "Validation of Normalisation",
+            formId: "validation-form",
+            onEdit: onValidationEdit,
+            startingValues: validationValues,
+            covered: validationCovered,
+            renderForm: renderValidationForm,
+            validate: validateValidation,
+            buildSheet: buildValidationSheet,
+            sheetMarkup: validationSheetMarkup,
+            buildReport: buildValidationReport,
+            fileName: (report) => `validation-${safeName(report.bq)}-${safeName(validationDay(report.fields))}.json`,
+            dateOf: (record) => niceDate(validationDay(record.values)),
+            unitButtons: validationButtons,
+            actions: {
+                "open-validation": (el) => openValidation(el.getAttribute("data-bq")),
+                "add-solution": addSolution,
+                "remove-solution": (el) => removeSolution(Number(el.getAttribute("data-row"))),
+            },
+            packFacts: validationPackFacts,
+        }),
+    };
+
+    /** What `each` gives for every kind, in the order of KINDS, joined. */
+    function eachKind(each) {
+        return Object.keys(KINDS).map((name) => each(KINDS[name])).join("");
+    }
+
+    /** The kind of the record on screen, or null. */
+    function currentKind() {
+        const record = currentRecord();
+        return record ? kindFor(record) : null;
+    }
+
+    /** The kind whose form an input or change landed in - through the record
+        on screen, never the form's id alone: a service and an installation
+        report share #report-form. */
+    function editedKind(target) {
+        const kind = currentKind();
+        return kind && target.closest(`#${kind.formId}`) ? kind : null;
+    }
+
     /* ---------------------------------------------------------------- events */
-    const ACTIONS = {
-        "open-unit": (el) => openUnit(el.getAttribute("data-bq")),
-        "open-installation": (el) => openInstallation(el.getAttribute("data-bq")),
+    const ACTIONS = Object.assign({
         "open-report": (el) => openReport(el.getAttribute("data-id")),
         "ask-delete": (el) => { state.confirmDelete = el.getAttribute("data-id"); render(); },
         "cancel-delete": () => { state.confirmDelete = ""; render(); },
@@ -2778,13 +3593,7 @@
         "share": () => { shareReport(); },
         "mark-sent": markSent,
         "edit": editRecord,
-        "new-parts": newParts,
-        "parts-start": toStart,
-        "add-row": (el) => addRow(el.getAttribute("data-kind")),
-        "remove-row": (el) => removeRow(Number(el.getAttribute("data-row"))),
-        "row-all": (el) => allUnits(Number(el.getAttribute("data-row"))),
-        "pick-item": pickItem,
-    };
+    }, ...Object.keys(KINDS).map((name) => KINDS[name].actions));
 
     function onClick(event) {
         if (!event.target.closest(".parts-pick")) closePickers();
@@ -2802,10 +3611,8 @@
         if (target.id === "unit-search") {
             state.unitQuery = target.value;
             applyUnitFilter();
-        } else if (target.closest("#report-form")) {
-            onFormEdit(target, false);
-        } else if (target.closest("#parts-form")) {
-            onPartsEdit(target, false);
+        } else if (editedKind(target)) {
+            editedKind(target).onEdit(target, false);
         }
     }
 
@@ -2813,25 +3620,16 @@
         const target = event.target;
         if (target.id === "pack-file") {
             if (target.files && target.files[0]) readPackFile(target.files[0]);
-        } else if (target.closest("#report-form")) {
-            onFormEdit(target, true);
-        } else if (target.closest("#parts-form")) {
-            onPartsEdit(target, true);
+        } else if (editedKind(target)) {
+            editedKind(target).onEdit(target, true);
         }
     }
 
     function onSubmit(event) {
-        if (event.target.id === "parts-form") {
-            event.preventDefault();
-            // Return in an item search box means "search", never "finish the sheet".
-            const active = document.activeElement;
-            if (active && active.hasAttribute && active.hasAttribute("data-pick")) return;
-            submitParts();
-            return;
-        }
-        if (event.target.id !== "report-form") return;
+        const kind = currentKind();
+        if (!kind || event.target.id !== kind.formId) return;
         event.preventDefault();
-        finish();
+        kind.submit();
     }
 
     function onRoute() {
